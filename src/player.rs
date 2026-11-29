@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use aes::cipher::{KeyIvInit, StreamCipher};
 use rodio::mixer::MixerSource;
+use rodio::source::SeekError;
 use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, SampleRate, Source};
 
 use crate::api::FileInfo;
@@ -412,6 +413,163 @@ fn watch_device(slot: Weak<Mutex<Option<SendDevice>>>, relay: Relay, lost: mpsc:
     });
 }
 
+/// Обёртка над декодером, которая пассивно снимает аудио-профиль трека при первом прослушивании.
+struct ProfileTap<S: Source> {
+    inner: S,
+    track_id: String,
+    analyzer: crate::audio_profile::StreamingAnalyzer,
+    saved: bool,
+}
+
+impl<S: Source> ProfileTap<S> {
+    fn new(inner: S, track_id: String) -> Self {
+        let analyzer = crate::audio_profile::StreamingAnalyzer::new(
+            inner.channels().get(),
+            inner.sample_rate().get(),
+        );
+        Self { inner, track_id, analyzer, saved: false }
+    }
+
+    fn flush_if_ready(&mut self, force: bool) {
+        if self.saved {
+            return;
+        }
+        if self.analyzer.ready() || (force && self.analyzer.has_minimum()) {
+            if let Some(profile) = self.analyzer.finalize() {
+                crate::audio_profile::put(&self.track_id, profile);
+                self.saved = true;
+            }
+        }
+    }
+}
+
+impl<S: Source> Iterator for ProfileTap<S> {
+    type Item = rodio::Sample;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let sample = self.inner.next();
+        match sample {
+            Some(s) => {
+                if !self.saved {
+                    self.analyzer.push_sample(s);
+                    if self.analyzer.ready() {
+                        self.flush_if_ready(false);
+                    }
+                }
+            }
+            None => self.flush_if_ready(true),
+        }
+        sample
+    }
+}
+
+impl<S: Source> Source for ProfileTap<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, position: Duration) -> Result<(), SeekError> {
+        self.inner.try_seek(position)
+    }
+}
+
+impl<S: Source> Drop for ProfileTap<S> {
+    fn drop(&mut self) {
+        self.flush_if_ready(true);
+    }
+}
+
+/// Скачивает (до ~6 МБ) и тихо анализирует профиль трека без вывода на звуковое устройство.
+pub fn analyze_file_info(info: &FileInfo) -> Result<crate::audio_profile::AudioProfile, String> {
+    if let Some(local_path) = info.url.strip_prefix(crate::uncensor::LOCAL) {
+        let path = Path::new(local_path);
+        let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+        let progress = Arc::new(Progress::default());
+        progress.written.store(len, Ordering::Release);
+        progress.finished.store(true, Ordering::Release);
+        return analyze_local_file(path, progress, len, &info.codec);
+    }
+
+    const MAX_ANALYZE_BYTES: u64 = 6 * 1024 * 1024;
+    static ANALYZE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = ANALYZE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = std::env::temp_dir().join(format!("tune-native-analyze-{}-{seq}.part", std::process::id()));
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(temp.clone());
+
+    let mut cipher = Cipher::new(info.key.as_deref())?;
+    let agent = agent();
+    let (mut body, full_len) = request(&agent, &info.url, 0)?;
+    let target = full_len.min(MAX_ANALYZE_BYTES);
+    let mut out = File::create(&temp).map_err(|e| e.to_string())?;
+    let mut written = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    while written < target {
+        let max = ((target - written) as usize).min(buf.len());
+        match body.read(&mut buf[..max]) {
+            Ok(0) => break,
+            Ok(n) => {
+                cipher.apply(&mut buf[..n]);
+                out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                written += n as u64;
+            }
+            Err(_) => break,
+        }
+    }
+    drop(out);
+    if written == 0 {
+        return Err("Пустой аудиофайл для анализа".into());
+    }
+    let progress = Arc::new(Progress::default());
+    progress.written.store(written, Ordering::Release);
+    progress.finished.store(true, Ordering::Release);
+    analyze_local_file(&temp, progress, written, &info.codec)
+}
+
+fn analyze_local_file(path: &Path, progress: Arc<Progress>, len: u64, codec: &str) -> Result<crate::audio_profile::AudioProfile, String> {
+    let reader = Reader { file: File::open(path).map_err(|e| e.to_string())?, pos: 0, len, progress };
+    let mut decoder: Box<dyn Source + Send> = if codec.starts_with("he-aac") {
+        Box::new(crate::heaac::HeAac::new(reader, len)?)
+    } else {
+        Box::new(
+            Decoder::builder()
+                .with_data(reader)
+                .with_byte_len(len)
+                .with_seekable(true)
+                .with_hint(hint(codec))
+                .build()
+                .map_err(|e| format!("Не удалось разобрать аудио для анализа: {e}"))?,
+        )
+    };
+    let channels = decoder.channels().get();
+    let rate = decoder.sample_rate().get();
+    let mut analyzer = crate::audio_profile::StreamingAnalyzer::new(channels, rate);
+    let max_samples = (rate as usize) * (channels.max(1) as usize) * 75;
+    for sample in decoder.by_ref().take(max_samples) {
+        analyzer.push_sample(sample);
+    }
+    analyzer
+        .finalize()
+        .ok_or_else(|| "Недостаточно аудиоданных для анализа".to_string())
+}
+
 impl Player {
     pub fn new() -> Result<Self, String> {
         let (signal, lost) = mpsc::channel();
@@ -504,21 +662,29 @@ impl Player {
 
     /// Блокирует поток до начала звука, поэтому зовётся в фоне.
     pub fn play(&self, generation: u64, info: &FileInfo) -> Result<(), String> {
+        self.play_for(generation, None, info)
+    }
+
+    pub fn play_for(&self, generation: u64, track_id: Option<&str>, info: &FileInfo) -> Result<(), String> {
         let path = Self::temp_path(generation);
         let progress = Arc::new(Progress::default());
         *self.current.lock().unwrap() = Some(progress.clone());
         let len = download(info, &path, progress.clone())?;
-        self.start(generation, &path, progress, len, &info.codec)
+        self.start(generation, track_id, &path, progress, len, &info.codec)
     }
 
     /// Играет скачанный файл: он уже целиком на диске и после трека не удаляется.
     pub fn play_file(&self, generation: u64, path: &Path, codec: &str) -> Result<(), String> {
+        self.play_file_for(generation, None, path, codec)
+    }
+
+    pub fn play_file_for(&self, generation: u64, track_id: Option<&str>, path: &Path, codec: &str) -> Result<(), String> {
         let len = std::fs::metadata(path).map_err(|_| "Скачанный файл пропал".to_string())?.len();
         let progress = Arc::new(Progress::default());
         progress.written.store(len, Ordering::Release);
         progress.finished.store(true, Ordering::Release);
         *self.current.lock().unwrap() = Some(progress.clone());
-        self.start(generation, path, progress, len, codec)
+        self.start(generation, track_id, path, progress, len, codec)
     }
 
     /// Начинает качать следующий трек заранее, чтобы он зазвучал без паузы.
@@ -535,6 +701,10 @@ impl Player {
 
     /// Запускает подготовленный файл. `None` — такого нет, файл надо запросить обычным путём.
     pub fn play_prepared(&self, generation: u64, key: &str) -> Option<Result<crate::api::Sound, String>> {
+        self.play_prepared_for(generation, None, key)
+    }
+
+    pub fn play_prepared_for(&self, generation: u64, track_id: Option<&str>, key: &str) -> Option<Result<crate::api::Sound, String>> {
         let prepared = {
             let mut slot = self.prepared.lock().unwrap();
             if slot.as_ref().is_none_or(|p| p.key != key) {
@@ -544,10 +714,10 @@ impl Player {
         };
         *self.current.lock().unwrap() = Some(prepared.progress.clone());
         *self.current_file.lock().unwrap() = Some(prepared.path.clone());
-        Some(self.start(generation, &prepared.path, prepared.progress, prepared.len, &prepared.codec).map(|()| prepared.sound))
+        Some(self.start(generation, track_id, &prepared.path, prepared.progress, prepared.len, &prepared.codec).map(|()| prepared.sound))
     }
 
-    fn start(&self, generation: u64, path: &Path, progress: Arc<Progress>, len: u64, codec: &str) -> Result<(), String> {
+    fn start(&self, generation: u64, track_id: Option<&str>, path: &Path, progress: Arc<Progress>, len: u64, codec: &str) -> Result<(), String> {
         let reader = Reader { file: File::open(path).map_err(|e| e.to_string())?, pos: 0, len, progress };
         // HE-AAC целиком понимает только декодер Windows, остальное — symphonia внутри rodio.
         let decoder: Box<dyn Source + Send> = if codec.starts_with("he-aac") {
@@ -573,7 +743,11 @@ impl Player {
         let output = self.output();
         let clock = Clock::default();
         *self.clock.lock().unwrap() = Some(clock.clone());
-        let stretched = Stretched::new(Faded::new(Equalized::new(decoder, self.eq.clone()), fade_in, fade_out), self.speed.clone(), clock);
+        let tapped: Box<dyn Source + Send> = match track_id.filter(|id| crate::audio_profile::get(id).is_none()) {
+            Some(id) => Box::new(ProfileTap::new(decoder, id.to_string())),
+            None => decoder,
+        };
+        let stretched = Stretched::new(Faded::new(Equalized::new(tapped, self.eq.clone()), fade_in, fade_out), self.speed.clone(), clock);
         let spatial = crate::spatial::Spatial::new(stretched, self.eight_d.clone());
         output.append(crate::reverb::Reverb::new(spatial, self.reverb.clone()));
         // Если переход начинается не с нуля, новый трек сразу встаёт на свою точку.

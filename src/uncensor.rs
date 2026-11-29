@@ -44,6 +44,9 @@ const SYNTHETIC_PLAYLIST_BASE: u64 = 9_000_000;
 const SYNC_ID_MAX_DELTA: u64 = 999_999_999;
 const SYNC_EPOCH_OFFSET: u64 = 1_700_000_000;
 const SYNC_TOMBSTONE_TTL_SECS: u64 = 2_592_000;
+const HISTORY_SYNC_LIMIT: usize = 100;
+const REMOTE_PLAY_TIMES_SYNC_LIMIT: usize = 25;
+const REMOTE_TIME_PUSH_INTERVAL_SECS: u64 = 60;
 pub const SYNC_DESCRIPTION_MAX_CHARS: usize = 490;
 const SYNC_TAG_PREFIX: &str = "[tune-sync:v1:";
 
@@ -92,8 +95,10 @@ static VERSION: AtomicU64 = AtomicU64::new(0);
 /// Свои подмены: { track | album | artist: { id: поля } }.
 static OWN: RwLock<Option<Value>> = RwLock::new(None);
 static LOCAL_LIB: RwLock<Option<LocalLibrary>> = RwLock::new(None);
+static PLAY_TIMES: RwLock<Option<HashMap<String, u64>>> = RwLock::new(None);
 static REMOTE_SYNC_GEN: AtomicU64 = AtomicU64::new(0);
 static LAST_LOCAL_TS: AtomicU64 = AtomicU64::new(0);
+static LAST_REMOTE_TIME_PUSH_AT: AtomicU64 = AtomicU64::new(0);
 
 pub fn version() -> u64 {
     VERSION.load(Ordering::Relaxed)
@@ -471,6 +476,23 @@ fn build_catalog_track_value(id: &str, list: &List) -> Option<Value> {
         }
     }
     Some(Value::Object(obj))
+}
+
+pub fn catalog_wave_track_ids() -> Vec<String> {
+    let Some(list) = catalog_only() else {
+        return Vec::new();
+    };
+    list.files
+        .keys()
+        .filter(|id| auto_on(Kind::Track, id))
+        .cloned()
+        .collect()
+}
+
+pub fn catalog_audio_profile(id: &str) -> Option<crate::audio_profile::AudioProfile> {
+    let list = catalog_only()?;
+    let val = list.tracks.get(id)?.get("audioProfile")?;
+    crate::audio_profile::AudioProfile::from_json(val)
 }
 
 pub fn catalog_track_json(id: &str) -> Option<Value> {
@@ -954,6 +976,7 @@ struct LwwEntry {
 struct PlaylistLwwEntry {
     tracks: Vec<String>,
     ts: u64,
+    added: HashMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -966,6 +989,8 @@ struct LocalLibrary {
     liked_playlists: Vec<String>,
     playlist_tracks: HashMap<String, Vec<String>>,
     pins: Vec<String>,
+    history: Vec<(String, u64)>,
+    remote_play_times: HashMap<String, u64>,
     liked_tracks_lww: HashMap<String, LwwEntry>,
     disliked_tracks_lww: HashMap<String, LwwEntry>,
     liked_albums_lww: HashMap<String, LwwEntry>,
@@ -974,6 +999,7 @@ struct LocalLibrary {
     liked_playlists_lww: HashMap<String, LwwEntry>,
     playlist_tracks_lww: HashMap<String, PlaylistLwwEntry>,
     pins_lww: HashMap<String, LwwEntry>,
+    history_lww: HashMap<String, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1399,6 +1425,20 @@ impl LocalLibrary {
         items.into_iter().map(|(id, _)| id.clone()).collect()
     }
 
+    fn sorted_timestamps(map: &HashMap<String, u64>, limit: usize) -> Vec<(String, u64)> {
+        let mut items: Vec<(String, u64)> = map.iter().map(|(id, ts)| (id.clone(), *ts)).collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items.truncate(limit);
+        items
+    }
+
+    fn trim_timestamp_map(map: &mut HashMap<String, u64>, limit: usize) {
+        if map.len() <= limit {
+            return;
+        }
+        *map = Self::sorted_timestamps(map, limit).into_iter().collect();
+    }
+
     fn rebuild_active_lists(&mut self) {
         self.liked_tracks = Self::sorted_active(&self.liked_tracks_lww);
         self.disliked_tracks = Self::sorted_active(&self.disliked_tracks_lww);
@@ -1407,6 +1447,10 @@ impl LocalLibrary {
         self.disliked_artists = Self::sorted_active(&self.disliked_artists_lww);
         self.liked_playlists = Self::sorted_active(&self.liked_playlists_lww);
         self.pins = Self::sorted_active(&self.pins_lww);
+        self.history = Self::sorted_timestamps(&self.history_lww, HISTORY_SYNC_LIMIT);
+        let kept: HashSet<&str> = self.history.iter().map(|(id, _)| id.as_str()).collect();
+        self.history_lww.retain(|id, _| kept.contains(id.as_str()));
+        Self::trim_timestamp_map(&mut self.remote_play_times, REMOTE_PLAY_TIMES_SYNC_LIMIT);
 
         self.playlist_tracks.clear();
         for (k, entry) in &self.playlist_tracks_lww {
@@ -1414,6 +1458,28 @@ impl LocalLibrary {
                 self.playlist_tracks.insert(k.clone(), entry.tracks.clone());
             }
         }
+    }
+
+    fn history_map_from_value(v: &Value) -> HashMap<String, u64> {
+        let mut out = HashMap::new();
+        if let Some(obj) = v.as_object() {
+            for (k, ts_val) in obj {
+                if let Some(ts) = ts_val.as_u64() {
+                    out.entry(k.clone())
+                        .and_modify(|cur: &mut u64| *cur = (*cur).max(ts))
+                        .or_insert(ts);
+                }
+            }
+        }
+        out
+    }
+
+    fn history_map_to_value(map: &HashMap<String, u64>) -> Value {
+        let mut obj = Map::new();
+        for (k, ts) in map {
+            obj.insert(k.clone(), json!(ts));
+        }
+        Value::Object(obj)
     }
 
     fn lww_map_from_value(v: &Value) -> HashMap<String, LwwEntry> {
@@ -1445,7 +1511,8 @@ impl LocalLibrary {
             for (k, entry) in obj {
                 if let Some(ts) = entry["ts"].as_u64() {
                     let tracks = Self::str_list(&entry["tracks"]);
-                    out.insert(k.clone(), PlaylistLwwEntry { tracks, ts });
+                    let added = Self::history_map_from_value(&entry["added"]);
+                    out.insert(k.clone(), PlaylistLwwEntry { tracks, ts, added });
                 }
             }
         }
@@ -1455,10 +1522,21 @@ impl LocalLibrary {
     fn playlist_lww_map_to_value(map: &HashMap<String, PlaylistLwwEntry>) -> Value {
         let mut obj = Map::new();
         for (k, entry) in map {
-            obj.insert(
-                k.clone(),
-                json!({ "tracks": entry.tracks, "ts": entry.ts }),
-            );
+            if entry.added.is_empty() {
+                obj.insert(
+                    k.clone(),
+                    json!({ "tracks": entry.tracks, "ts": entry.ts }),
+                );
+            } else {
+                obj.insert(
+                    k.clone(),
+                    json!({
+                        "tracks": entry.tracks,
+                        "ts": entry.ts,
+                        "added": Self::history_map_to_value(&entry.added)
+                    }),
+                );
+            }
         }
         Value::Object(obj)
     }
@@ -1485,6 +1563,10 @@ impl LocalLibrary {
                 .get("playlistTracks")
                 .map(Self::playlist_lww_map_from_value)
                 .unwrap_or_default();
+            let remote_play_times = lww
+                .get("remotePlayTimes")
+                .map(Self::history_map_from_value)
+                .unwrap_or_else(|| Self::history_map_from_value(&v["remotePlayTimes"]));
             let mut lib = Self {
                 liked_tracks_lww: get_lww("likedTracks"),
                 disliked_tracks_lww: get_lww("dislikedTracks"),
@@ -1494,6 +1576,11 @@ impl LocalLibrary {
                 liked_playlists_lww: get_lww("likedPlaylists"),
                 playlist_tracks_lww,
                 pins_lww: get_lww("pins"),
+                history_lww: lww
+                    .get("history")
+                    .map(Self::history_map_from_value)
+                    .unwrap_or_default(),
+                remote_play_times,
                 ..Self::default()
             };
             lib.rebuild_active_lists();
@@ -1516,11 +1603,17 @@ impl LocalLibrary {
             for (k, arr) in obj {
                 let ids = Self::str_list(arr);
                 if !ids.is_empty() {
+                    let added = ids
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, id)| (id.clone(), now_sec.saturating_sub(idx as u64)))
+                        .collect();
                     playlist_tracks_lww.insert(
                         k.clone(),
                         PlaylistLwwEntry {
                             tracks: ids,
                             ts: now_sec,
+                            added,
                         },
                     );
                 }
@@ -1536,6 +1629,7 @@ impl LocalLibrary {
             liked_playlists_lww,
             playlist_tracks_lww,
             pins_lww,
+            remote_play_times: Self::history_map_from_value(&v["remotePlayTimes"]),
             ..Self::default()
         };
         lib.rebuild_active_lists();
@@ -1559,6 +1653,8 @@ impl LocalLibrary {
             "likedPlaylists": self.liked_playlists,
             "playlistTracks": self.playlist_tracks,
             "pins": self.pins,
+            "history": self.history.iter().map(|(id, ts)| json!([id, ts])).collect::<Vec<_>>(),
+            "remotePlayTimes": Self::history_map_to_value(&self.remote_play_times),
             "lww": {
                 "likedTracks": Self::lww_map_to_value(&self.liked_tracks_lww),
                 "dislikedTracks": Self::lww_map_to_value(&self.disliked_tracks_lww),
@@ -1568,6 +1664,7 @@ impl LocalLibrary {
                 "likedPlaylists": Self::lww_map_to_value(&self.liked_playlists_lww),
                 "playlistTracks": Self::playlist_lww_map_to_value(&self.playlist_tracks_lww),
                 "pins": Self::lww_map_to_value(&self.pins_lww),
+                "history": Self::history_map_to_value(&self.history_lww),
             }
         })
     }
@@ -1580,6 +1677,8 @@ impl LocalLibrary {
             || !self.disliked_artists.is_empty()
             || !self.liked_playlists.is_empty()
             || !self.pins.is_empty()
+            || !self.history.is_empty()
+            || !self.remote_play_times.is_empty()
         {
             return true;
         }
@@ -1725,6 +1824,7 @@ impl LocalLibrary {
             .or_default();
         entry.tracks.retain(|x| x != track_id);
         entry.tracks.insert(0, track_id.to_string());
+        entry.added.insert(track_id.to_string(), ts);
         entry.ts = ts;
         self.rebuild_active_lists();
     }
@@ -1743,6 +1843,7 @@ impl LocalLibrary {
         };
         let before = entry.tracks.len();
         entry.tracks.retain(|x| x != track_id);
+        entry.added.remove(track_id);
         if entry.tracks.len() == before {
             return false;
         }
@@ -1790,6 +1891,7 @@ impl LocalLibrary {
         let ts = next_local_ts(entry.ts.saturating_add(1));
         let had = !entry.tracks.is_empty();
         entry.tracks.clear();
+        entry.added.clear();
         entry.ts = ts;
         self.rebuild_active_lists();
         had
@@ -1806,6 +1908,43 @@ impl LocalLibrary {
             .get(key)
             .map_or(0, |e| e.ts.saturating_add(1));
         self.set_pin_at(key, pinned, next_local_ts(min));
+    }
+
+    fn record_history_at(&mut self, id: &str, ts: u64) -> bool {
+        let prev = self.history_lww.get(id).copied();
+        if prev.is_some_and(|p| p >= ts) {
+            return false;
+        }
+        self.history_lww.insert(id.to_string(), ts);
+        self.rebuild_active_lists();
+        true
+    }
+
+    fn record_history(&mut self, id: &str) -> bool {
+        self.record_history_at(id, now())
+    }
+
+    fn record_remote_play_time_at(&mut self, id: &str, ts: u64) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        let prev = self.remote_play_times.get(id).copied();
+        if prev.is_some_and(|p| p >= ts) {
+            return false;
+        }
+        self.remote_play_times.insert(id.to_string(), ts);
+        Self::trim_timestamp_map(&mut self.remote_play_times, REMOTE_PLAY_TIMES_SYNC_LIMIT);
+        true
+    }
+
+    fn seed_remote_play_times(&mut self, entries: &[(String, u64)]) -> bool {
+        let mut changed = false;
+        for (id, ts) in entries {
+            if self.record_remote_play_time_at(id, *ts) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn prune_expired_tombstones(&mut self, now_sec: u64) {
@@ -1937,6 +2076,25 @@ impl LocalLibrary {
             sections.push(format!("N:{}", encoded.join(",")));
         }
 
+        if !self.history.is_empty() {
+            let encoded: Vec<String> = self
+                .history
+                .iter()
+                .take(HISTORY_SYNC_LIMIT)
+                .map(|(id, ts)| format!("{}@{}", encode_sync_id(id, SYNTHETIC_TRACK_BASE), encode_sync_ts(*ts)))
+                .collect();
+            sections.push(format!("H:{}", encoded.join(",")));
+        }
+
+        let remote_times = Self::sorted_timestamps(&self.remote_play_times, REMOTE_PLAY_TIMES_SYNC_LIMIT);
+        if !remote_times.is_empty() {
+            let encoded: Vec<String> = remote_times
+                .into_iter()
+                .map(|(id, ts)| format!("{}@{}", encode_sync_id(&id, SYNTHETIC_TRACK_BASE), encode_sync_ts(ts)))
+                .collect();
+            sections.push(format!("T:{}", encoded.join(",")));
+        }
+
         sections.join(";")
     }
 
@@ -1956,6 +2114,33 @@ impl LocalLibrary {
                 true
             }
         }
+    }
+
+    fn decode_ts_section(
+        code: &str,
+        body: &str,
+        target: &mut HashMap<String, u64>,
+    ) -> Result<(), String> {
+        if body.is_empty() {
+            return Ok(());
+        }
+        for tok in body.split(',') {
+            if tok.is_empty() {
+                continue;
+            }
+            let (enc_id, ts_tok) = tok
+                .split_once('@')
+                .ok_or_else(|| format!("нет времени {code}: {tok}"))?;
+            let id = decode_sync_id(enc_id, SYNTHETIC_TRACK_BASE)
+                .ok_or_else(|| format!("некорректный id {code}: {enc_id}"))?;
+            let ts = decode_sync_ts(ts_tok)
+                .ok_or_else(|| format!("некорректная метка времени {code}: {ts_tok}"))?;
+            target
+                .entry(id)
+                .and_modify(|cur| *cur = (*cur).max(ts))
+                .or_insert(ts);
+        }
+        Ok(())
     }
 
     fn decode_lww_section(
@@ -2035,9 +2220,17 @@ impl LocalLibrary {
                                 Some(u) if !u.is_empty() => format!("{u}:{kind}"),
                                 _ => kind.to_string(),
                             };
-                            let incoming = PlaylistLwwEntry { tracks, ts };
+                            let added = tracks.iter().map(|id| (id.clone(), ts)).collect();
+                            let mut incoming = PlaylistLwwEntry { tracks, ts, added };
                             match lib.playlist_tracks_lww.get_mut(&key) {
-                                Some(cur) if incoming.ts > cur.ts => *cur = incoming,
+                                Some(cur) if incoming.ts > cur.ts => {
+                                    for tid in &incoming.tracks {
+                                        if let Some(&old_ts) = cur.added.get(tid) {
+                                            incoming.added.insert(tid.clone(), old_ts);
+                                        }
+                                    }
+                                    *cur = incoming;
+                                }
                                 None => {
                                     lib.playlist_tracks_lww.insert(key, incoming);
                                 }
@@ -2074,6 +2267,8 @@ impl LocalLibrary {
                         }
                     }
                 }
+                "H" => Self::decode_ts_section("H", body, &mut lib.history_lww)?,
+                "T" => Self::decode_ts_section("T", body, &mut lib.remote_play_times)?,
                 _ => {}
             }
         }
@@ -2113,6 +2308,8 @@ impl LocalLibrary {
             self.liked_playlists.clone(),
             self.playlist_tracks.clone(),
             self.pins.clone(),
+            self.history.clone(),
+            Self::sorted_timestamps(&self.remote_play_times, REMOTE_PLAY_TIMES_SYNC_LIMIT),
         );
         let mut lww_changed = false;
 
@@ -2142,7 +2339,18 @@ impl LocalLibrary {
                                 || (incoming.tracks.len() == cur.tracks.len()
                                     && incoming.tracks < cur.tracks)));
                     if take {
+                        let prev_added = cur.added.clone();
                         *cur = incoming.clone();
+                        for tid in &cur.tracks {
+                            let merged_ts = prev_added
+                                .get(tid)
+                                .copied()
+                                .into_iter()
+                                .chain(incoming.added.get(tid).copied())
+                                .max()
+                                .unwrap_or(cur.ts);
+                            cur.added.insert(tid.clone(), merged_ts);
+                        }
                         lww_changed = true;
                     }
                 }
@@ -2150,6 +2358,22 @@ impl LocalLibrary {
                     self.playlist_tracks_lww.insert(key.clone(), incoming.clone());
                     lww_changed = true;
                 }
+            }
+        }
+
+        for (id, &ts) in &remote.history_lww {
+            let entry = self.history_lww.entry(id.clone()).or_insert(0);
+            if ts > *entry {
+                *entry = ts;
+                lww_changed = true;
+            }
+        }
+
+        for (id, &ts) in &remote.remote_play_times {
+            let entry = self.remote_play_times.entry(id.clone()).or_insert(0);
+            if ts > *entry {
+                *entry = ts;
+                lww_changed = true;
             }
         }
 
@@ -2166,6 +2390,8 @@ impl LocalLibrary {
                 self.liked_playlists.clone(),
                 self.playlist_tracks.clone(),
                 self.pins.clone(),
+                self.history.clone(),
+                Self::sorted_timestamps(&self.remote_play_times, REMOTE_PLAY_TIMES_SYNC_LIMIT),
             );
         (lww_changed, active_changed)
     }
@@ -2217,6 +2443,16 @@ impl LocalLibrary {
                 }
                 None if !le.tracks.is_empty() => return true,
                 _ => {}
+            }
+        }
+        for (id, ts) in &self.history {
+            if *ts > remote.history_lww.get(id).copied().unwrap_or(0) {
+                return true;
+            }
+        }
+        for (id, ts) in Self::sorted_timestamps(&self.remote_play_times, REMOTE_PLAY_TIMES_SYNC_LIMIT) {
+            if ts > remote.remote_play_times.get(&id).copied().unwrap_or(0) {
+                return true;
             }
         }
         false
@@ -2505,6 +2741,22 @@ pub fn local_liked_tracks() -> Vec<String> {
     with_local_lib_read(|lib| lib.liked_tracks.clone())
 }
 
+pub fn local_liked_tracks_timed() -> Vec<(String, u64)> {
+    if !catalog_enabled() {
+        return Vec::new();
+    }
+    with_local_lib_read(|lib| {
+        let mut items: Vec<(String, u64)> = lib
+            .liked_tracks_lww
+            .iter()
+            .filter(|(_, e)| e.active)
+            .map(|(id, e)| (id.clone(), e.ts))
+            .collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items
+    })
+}
+
 pub fn set_local_track_liked(id: &str, liked: bool) -> Result<(), String> {
     mutate_local_lib(|lib| {
         lib.set_track_liked(id, liked);
@@ -2590,6 +2842,23 @@ pub fn local_playlist_tracks(uid: &str, kind: &str) -> Vec<String> {
     with_local_lib_read(|lib| lib.playlist_tracks.get(&key).cloned().unwrap_or_default())
 }
 
+pub fn local_playlist_tracks_timed(uid: &str, kind: &str) -> Vec<(String, u64)> {
+    if !catalog_enabled() {
+        return Vec::new();
+    }
+    let key = format!("{uid}:{kind}");
+    with_local_lib_read(|lib| {
+        let Some(entry) = lib.playlist_tracks_lww.get(&key) else {
+            return Vec::new();
+        };
+        entry
+            .tracks
+            .iter()
+            .map(|id| (id.clone(), entry.added.get(id).copied().unwrap_or(entry.ts)))
+            .collect()
+    })
+}
+
 pub fn add_local_playlist_track(uid: &str, kind: &str, track_id: &str) -> Result<(), String> {
     let key = format!("{uid}:{kind}");
     mutate_local_lib(|lib| {
@@ -2617,6 +2886,114 @@ pub fn move_local_playlist_track(
 pub fn clear_local_playlist(uid: &str, kind: &str) {
     let key = format!("{uid}:{kind}");
     let _ = mutate_local_lib(|lib| lib.clear_playlist_tracks(&key));
+}
+
+pub fn local_history() -> Vec<(String, u64)> {
+    if !catalog_enabled() {
+        return Vec::new();
+    }
+    with_local_lib_read(|lib| lib.history.clone())
+}
+
+pub fn record_local_history(id: &str) -> Result<(), String> {
+    mutate_local_lib(|lib| lib.record_history(id))
+}
+
+fn play_times_path() -> std::path::PathBuf {
+    crate::api::data_dir().join("play-times.json")
+}
+
+fn load_play_times() -> HashMap<String, u64> {
+    let Ok(bytes) = std::fs::read(play_times_path()) else {
+        return HashMap::new();
+    };
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&bytes) else {
+        return HashMap::new();
+    };
+    obj.into_iter().filter_map(|(k, v)| v.as_u64().map(|ts| (k, ts))).collect()
+}
+
+pub fn record_play_time(id: &str) {
+    if id.is_empty() {
+        return;
+    }
+    let ts = now();
+    let snapshot: Option<HashMap<String, u64>> = {
+        let mut guard = PLAY_TIMES.write().unwrap();
+        let map = guard.get_or_insert_with(load_play_times);
+        if map.get(id).is_some_and(|prev| *prev >= ts) {
+            None
+        } else {
+            map.insert(id.to_string(), ts);
+            if map.len() > 500 {
+                let mut entries: Vec<(String, u64)> = map.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                entries.sort_by(|a, b| b.1.cmp(&a.1));
+                entries.truncate(500);
+                *map = entries.into_iter().collect();
+            }
+            Some(map.clone())
+        }
+    };
+    if let Some(map) = snapshot {
+        std::thread::spawn(move || {
+            let dir = crate::api::data_dir();
+            if std::fs::create_dir_all(&dir).is_ok() {
+                if let Ok(json) = serde_json::to_string(&map) {
+                    let _ = std::fs::write(play_times_path(), json);
+                }
+            }
+        });
+    }
+
+    if !is_synthetic_track_id(id) {
+        let mut should_push = false;
+        let save_res = {
+            let mut guard = LOCAL_LIB.write().unwrap();
+            let lib = guard.get_or_insert_with(load_or_migrate_local_library);
+            let latest_cat = lib.history.first().map(|(_, t)| *t);
+            let had_above = latest_cat
+                .is_some_and(|ct| lib.remote_play_times.values().any(|&rt| rt > ct));
+            let changed = lib.record_remote_play_time_at(id, ts);
+            if changed {
+                let is_crossing = latest_cat.is_some_and(|ct| ts > ct) && !had_above;
+                let last_push = LAST_REMOTE_TIME_PUSH_AT.load(Ordering::Relaxed);
+                let interval_elapsed = ts.saturating_sub(last_push) >= REMOTE_TIME_PUSH_INTERVAL_SECS;
+                if is_crossing || interval_elapsed {
+                    LAST_REMOTE_TIME_PUSH_AT.store(ts, Ordering::Relaxed);
+                    should_push = true;
+                }
+                Some(write_local_library(lib))
+            } else {
+                None
+            }
+        };
+        if let Some(Ok(())) = save_res {
+            if should_push {
+                crate::api::schedule_sync_push();
+            }
+        }
+    }
+}
+
+pub fn play_times() -> HashMap<String, u64> {
+    let mut guard = PLAY_TIMES.write().unwrap();
+    guard.get_or_insert_with(load_play_times).clone()
+}
+
+pub fn synced_play_times() -> HashMap<String, u64> {
+    with_local_lib_read(|lib| lib.remote_play_times.clone())
+}
+
+pub fn seed_synced_play_times() {
+    let non_synth: HashMap<String, u64> = play_times()
+        .into_iter()
+        .filter(|(id, _)| !is_synthetic_track_id(id))
+        .collect();
+    let top = LocalLibrary::sorted_timestamps(&non_synth, REMOTE_PLAY_TIMES_SYNC_LIMIT);
+    if top.is_empty() {
+        return;
+    }
+    let _ = mutate_local_lib(|lib| lib.seed_remote_play_times(&top));
 }
 
 pub fn local_pins() -> Vec<String> {
@@ -3051,5 +3428,91 @@ mod tests {
         let roundtrip = LocalLibrary::from_value_at(&migrated_lib.to_value(), 1_795_795_999);
         assert!(!roundtrip.1);
         assert_eq!(roundtrip.0, migrated_lib);
+    }
+
+    #[test]
+    fn sync_history_codec_merge_and_cap() {
+        let ts = 1_795_795_000u64;
+        let mut only_history = LocalLibrary::default();
+        assert!(!only_history.has_active_state(Some("u")));
+        only_history.record_history_at("9000000046", ts - 10);
+        only_history.record_history_at("555", ts);
+        assert!(only_history.has_active_state(Some("u")));
+
+        let wire = only_history.encode_payload(Some("u"), ts);
+        assert_eq!(wire, "H:~555@1l17w8,1a@1l17vy");
+        let decoded = LocalLibrary::decode_payload(&wire, Some("u")).unwrap();
+        assert_eq!(
+            decoded.history,
+            vec![
+                ("555".to_string(), ts),
+                ("9000000046".to_string(), ts - 10),
+            ]
+        );
+
+        let mut older = LocalLibrary::default();
+        older.record_history_at("9000000046", ts - 5);
+        older.record_history_at("555", ts - 100);
+        assert!(only_history.has_newer_state_than(&older, Some("u"), ts));
+        let (lww_changed, active_changed) = older.merge_from(&decoded);
+        assert!(lww_changed && active_changed);
+        assert_eq!(
+            older.history,
+            vec![
+                ("555".to_string(), ts),
+                ("9000000046".to_string(), ts - 5),
+            ]
+        );
+
+        // Cap at 100 entries, keeping newest.
+        let mut capped = LocalLibrary::default();
+        for i in 1..=120u64 {
+            capped.record_history_at(&(9_000_000_000 + i).to_string(), ts + i);
+        }
+        assert_eq!(capped.history.len(), HISTORY_SYNC_LIMIT);
+        assert_eq!(capped.history.first().unwrap().0, "9000000120");
+        assert_eq!(capped.history.last().unwrap().0, "9000000021");
+
+        // JSON persistence roundtrip.
+        let (reloaded, migrated) = LocalLibrary::from_value_at(&capped.to_value(), ts);
+        assert!(!migrated);
+        assert_eq!(reloaded.history, capped.history);
+    }
+
+    #[test]
+    fn sync_remote_play_times_codec_merge_and_cap() {
+        let ts = 1_795_795_000u64;
+        let mut a = LocalLibrary::default();
+        assert!(a.record_remote_play_time_at("100", ts - 10));
+        assert!(a.record_remote_play_time_at("200", ts));
+        assert!(a.has_active_state(Some("u")));
+
+        let wire = a.encode_payload(Some("u"), ts);
+        assert_eq!(wire, "T:~200@1l17w8,~100@1l17vy");
+        let decoded = LocalLibrary::decode_payload(&wire, Some("u")).unwrap();
+        assert_eq!(decoded.remote_play_times.get("200").copied(), Some(ts));
+        assert_eq!(decoded.remote_play_times.get("100").copied(), Some(ts - 10));
+
+        let mut b = LocalLibrary::default();
+        b.record_remote_play_time_at("200", ts - 50);
+        b.record_remote_play_time_at("300", ts + 5);
+        assert!(a.has_newer_state_than(&b, Some("u"), ts));
+        let (lww_changed, active_changed) = b.merge_from(&decoded);
+        assert!(lww_changed && active_changed);
+        assert_eq!(b.remote_play_times.get("200").copied(), Some(ts));
+        assert_eq!(b.remote_play_times.get("300").copied(), Some(ts + 5));
+        assert_eq!(b.remote_play_times.get("100").copied(), Some(ts - 10));
+
+        let mut capped = LocalLibrary::default();
+        for i in 1..=40u64 {
+            capped.record_remote_play_time_at(&(10_000 + i).to_string(), ts + i);
+        }
+        assert_eq!(capped.remote_play_times.len(), REMOTE_PLAY_TIMES_SYNC_LIMIT);
+        assert!(capped.remote_play_times.contains_key("10040"));
+        assert!(capped.remote_play_times.contains_key("10016"));
+        assert!(!capped.remote_play_times.contains_key("10015"));
+
+        let (reloaded, _) = LocalLibrary::from_value_at(&capped.to_value(), ts);
+        assert_eq!(reloaded.remote_play_times, capped.remote_play_times);
     }
 }

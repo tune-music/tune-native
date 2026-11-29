@@ -569,33 +569,168 @@ fn merge_prefix_ids(prefix: Vec<String>, base: Vec<String>) -> Vec<String> {
     out
 }
 
+fn parse_iso_epoch_sec(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(if n >= 10_000_000_000 { n / 1000 } else { n });
+    }
+    let s = v.as_str()?.trim();
+    if s.len() < 19 || s.as_bytes().get(10) != Some(&b'T') {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: i64 = s.get(5..7)?.parse().ok()?;
+    let day: i64 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    let tz_start = s[19..].find(['Z', 'z', '+', '-']).map(|i| 19 + i);
+    let offset_secs: i64 = match tz_start.and_then(|idx| s.get(idx..)) {
+        None | Some("Z") | Some("z") => 0,
+        Some(tz) => {
+            let sign = if tz.starts_with('-') { -1 } else { 1 };
+            let digits: String = tz[1..].chars().filter(|c| c.is_ascii_digit()).collect();
+            let oh: i64 = digits.get(0..2).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let om: i64 = digits.get(2..4).and_then(|x| x.parse().ok()).unwrap_or(0);
+            sign * (oh * 3_600 + om * 60)
+        }
+    };
+    let epoch = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + min * 60 + sec - offset_secs;
+    (epoch >= 0).then_some(epoch as u64)
+}
+
+fn merge_timed_ordered<T>(
+    local: Vec<(T, u64)>,
+    remote: Vec<(T, Option<u64>)>,
+    ascending: bool,
+    id_of: impl Fn(&T) -> &str,
+) -> Vec<T> {
+    let mut local_q: std::collections::VecDeque<(T, u64)> = local.into();
+    let mut remote_q: std::collections::VecDeque<(T, Option<u64>)> = remote.into();
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(local_q.len() + remote_q.len());
+    let mut last_remote_ts: Option<u64> = None;
+
+    let mut push = |item: T| {
+        let id = id_of(&item).to_string();
+        if seen.insert(id) {
+            out.push(item);
+        }
+    };
+
+    while !local_q.is_empty() && !remote_q.is_empty() {
+        let local_ts = local_q.front().unwrap().1;
+        let remote_ts = remote_q.front().unwrap().1.or(last_remote_ts);
+        let take_remote = matches!(remote_ts, Some(rt) if if ascending { rt < local_ts } else { rt > local_ts });
+        if take_remote {
+            let (item, ts) = remote_q.pop_front().unwrap();
+            if ts.is_some() {
+                last_remote_ts = ts;
+            }
+            push(item);
+        } else {
+            let (item, _) = local_q.pop_front().unwrap();
+            push(item);
+        }
+    }
+    for (item, _) in local_q {
+        push(item);
+    }
+    for (item, _) in remote_q {
+        push(item);
+    }
+    out
+}
+
+fn merge_timed_desc<T>(local: Vec<(T, u64)>, remote: Vec<(T, Option<u64>)>, id_of: impl Fn(&T) -> &str) -> Vec<T> {
+    merge_timed_ordered(local, remote, false, id_of)
+}
+
+fn merge_timed_playlist<T>(
+    mut local: Vec<(T, u64)>,
+    remote: Vec<(T, Option<u64>)>,
+    force_desc: bool,
+    id_of: impl Fn(&T) -> &str,
+) -> Vec<T> {
+    let first_ts = remote.iter().find_map(|(_, ts)| *ts);
+    let last_ts = remote.iter().rev().find_map(|(_, ts)| *ts);
+    let ascending = !force_desc && matches!((first_ts, last_ts), (Some(a), Some(b)) if a < b);
+    if ascending {
+        local.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| id_of(&a.0).cmp(id_of(&b.0))));
+    } else {
+        local.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| id_of(&a.0).cmp(id_of(&b.0))));
+    }
+    merge_timed_ordered(local, remote, ascending, id_of)
+}
+
 /// Номера треков из «Мне нравится», сначала новые.
 pub fn liked_ids(uid: &str, token: &str) -> Result<Vec<String>, String> {
-    if let Ok(ids) = full_liked_ids(token) {
+    if let Ok(ids) = full_liked_ids_for(Some(uid), token) {
         return Ok(ids);
     }
     let v = get(&format!("users/{uid}/likes/tracks"), &[], token)?;
-    Ok(merge_prefix_ids(
-        crate::uncensor::local_liked_tracks(),
-        parse_liked_ids(result(&v)),
+    Ok(merge_timed_desc(
+        crate::uncensor::local_liked_tracks_timed(),
+        parse_liked_timed(result(&v)),
+        |id| id.as_str(),
     ))
 }
 
 pub fn full_liked_ids(token: &str) -> Result<Vec<String>, String> {
+    full_liked_ids_for(None, token)
+}
+
+fn full_liked_ids_for(uid: Option<&str>, token: &str) -> Result<Vec<String>, String> {
     let value = post("collection/sync", "application/json", r#"{"likedTracks":{"revision":0}}"#.to_string(), token)?;
-    let ids = parse_full_liked_ids(result(&value))?;
-    Ok(merge_prefix_ids(crate::uncensor::local_liked_tracks(), ids))
+    let mut remote = parse_full_liked_timed(result(&value))?;
+    if !remote.is_empty() && remote.iter().all(|(_, ts)| ts.is_none()) {
+        if let Some(uid) = uid {
+            if let Ok(v) = get(&format!("users/{uid}/likes/tracks"), &[], token) {
+                let ts_map: HashMap<String, u64> = parse_liked_timed(result(&v))
+                    .into_iter()
+                    .filter_map(|(id, ts)| Some((id, ts?)))
+                    .collect();
+                for (id, ts) in &mut remote {
+                    *ts = ts_map.get(id).copied();
+                }
+            }
+        }
+    }
+    Ok(merge_timed_desc(
+        crate::uncensor::local_liked_tracks_timed(),
+        remote,
+        |id| id.as_str(),
+    ))
+}
+
+fn parse_full_liked_timed(value: &Value) -> Result<Vec<(String, Option<u64>)>, String> {
+    let rows = value["values"]["likedTracks"]["values"]["liked"].as_array().ok_or("Яндекс не прислал полный список лайков")?;
+    let mut seen = std::collections::HashSet::new();
+    Ok(rows
+        .iter()
+        .filter_map(|track| {
+            let id = id_text(&track["trackId"]).or_else(|| id_text(&track["id"]))?;
+            let ts = parse_iso_epoch_sec(&track["timestamp"]).or_else(|| parse_iso_epoch_sec(&track["addedAt"]));
+            Some((id, ts))
+        })
+        .filter(|(id, _)| seen.insert(id.clone()))
+        .collect())
 }
 
 fn parse_full_liked_ids(value: &Value) -> Result<Vec<String>, String> {
-    let rows = value["values"]["likedTracks"]["values"]["liked"].as_array().ok_or("Яндекс не прислал полный список лайков")?;
-    let mut seen = std::collections::HashSet::new();
-    Ok(rows.iter().filter_map(|track| id_text(&track["trackId"]).or_else(|| id_text(&track["id"])))
-        .filter(|id| seen.insert(id.clone())).collect())
+    Ok(parse_full_liked_timed(value)?.into_iter().map(|(id, _)| id).collect())
+}
+
+fn parse_liked_timed(v: &Value) -> Vec<(String, Option<u64>)> {
+    v["library"]["tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| Some((id_text(&t["id"])?, parse_iso_epoch_sec(&t["timestamp"]))))
+        .collect()
 }
 
 fn parse_liked_ids(v: &Value) -> Vec<String> {
-    v["library"]["tracks"].as_array().into_iter().flatten().filter_map(|t| id_text(&t["id"])).collect()
+    parse_liked_timed(v).into_iter().map(|(id, _)| id).collect()
 }
 
 /// Изменились ли «Мне нравится» с ревизии `revision`, например на другом устройстве.
@@ -605,7 +740,7 @@ pub fn likes_since(uid: &str, revision: u64, token: &str) -> Result<Option<(Vec<
     let v = get(&format!("users/{uid}/likes/tracks"), &[("if-modified-since-revision", &since)], token)?;
     let Some((_, next_revision)) = parse_likes_since(&v, revision)? else { return Ok(None) };
     // Some removed tracks are absent from the public playlist, even though their like is saved.
-    let ids = full_liked_ids(token)?;
+    let ids = full_liked_ids_for(Some(uid), token)?;
     Ok(Some((ids, next_revision)))
 }
 
@@ -647,6 +782,10 @@ pub fn tracks_by_ids(ids: &[String], token: &str) -> Result<Vec<Track>, String> 
             })
         })
     }).collect())
+}
+
+pub fn catalog_track(id: &str) -> Option<Track> {
+    crate::uncensor::catalog_track_json(id).as_ref().and_then(parse_track)
 }
 
 /// Какие из треков Яндекс закрыл или удалил: `available: false` в ответе как есть, до
@@ -853,6 +992,11 @@ struct PushQueue {
 static SYNC_SESSION: LazyLock<Mutex<Option<(String, String)>>> = LazyLock::new(Mutex::default);
 static PUSH_QUEUE: LazyLock<Mutex<PushQueue>> = LazyLock::new(Mutex::default);
 static SYNC_IO_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Mutex::default);
+static LAST_SYNC_PULL_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn epoch_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
 
 pub fn set_sync_session(uid: &str, token: &str) {
     if !uid.is_empty() && !token.is_empty() {
@@ -992,6 +1136,7 @@ pub fn sync_pull(uid: &str, token: &str) -> Result<bool, String> {
     set_sync_session(uid, token);
     let _guard = SYNC_IO_LOCK.lock().unwrap();
     let v = get_fresh(&format!("users/{uid}/playlists/list"), &[], token)?;
+    LAST_SYNC_PULL_SECS.store(epoch_secs(), std::sync::atomic::Ordering::Relaxed);
     let shards = extract_sync_shards(&v);
     let outcome = crate::uncensor::apply_remote_sync_shards(uid, &shards);
     drop(_guard);
@@ -999,6 +1144,17 @@ pub fn sync_pull(uid: &str, token: &str) -> Result<bool, String> {
         schedule_sync_push();
     }
     Ok(outcome.active_changed)
+}
+
+pub fn sync_pull_if_stale(min_interval_secs: u64) {
+    let last = LAST_SYNC_PULL_SECS.load(std::sync::atomic::Ordering::Relaxed);
+    if epoch_secs().saturating_sub(last) < min_interval_secs {
+        return;
+    }
+    let Some((uid, token)) = SYNC_SESSION.lock().unwrap().clone() else {
+        return;
+    };
+    let _ = sync_pull(&uid, &token);
 }
 
 fn parse_playlist(v: &Value, uid: &str) -> Option<Playlist> {
@@ -1145,6 +1301,17 @@ pub fn pins(token: &str) -> Result<Vec<Pin>, String> {
     Ok(out)
 }
 
+fn merge_artist_all_tracks(remote: Vec<Track>, extra: Vec<Track>) -> Vec<Track> {
+    let mut seen: HashSet<String> = remote.iter().map(|t| t.id.clone()).collect();
+    let mut out = remote;
+    for track in extra {
+        if seen.insert(track.id.clone()) {
+            out.push(track);
+        }
+    }
+    out
+}
+
 pub fn playlist_tracks(playlist: &Playlist, token: &str) -> Result<Vec<Track>, String> {
     match playlist.source {
         Source::Playlist if playlist.owner == crate::uncensor::CATALOG_OWNER => {
@@ -1165,23 +1332,50 @@ pub fn playlist_tracks(playlist: &Playlist, token: &str) -> Result<Vec<Track>, S
         }
         Source::Artist => {
             let v = get(&format!("artists/{}/tracks", playlist.kind), &[("page-size", "100")], token)?;
-            return Ok(result(&v)["tracks"].as_array().into_iter().flatten().filter_map(parse_track).collect());
+            let remote: Vec<Track> = result(&v)["tracks"].as_array().into_iter().flatten().filter_map(parse_track).collect();
+            let (ins_tracks, _) = crate::uncensor::artist_inserts(&playlist.kind);
+            let extra = if ins_tracks.is_empty() {
+                Vec::new()
+            } else {
+                tracks_by_ids(&ins_tracks, token).unwrap_or_default()
+            };
+            return Ok(merge_artist_all_tracks(remote, extra));
         }
     }
     let v = get(&format!("users/{}/playlists/{}", playlist.owner, playlist.kind), &[("rich-tracks", "true")], token)?;
-    let local_ids = crate::uncensor::local_playlist_tracks(&playlist.owner, &playlist.kind);
-    let mut out = if local_ids.is_empty() {
-        Vec::new()
+    let mut local_timed = if playlist.kind == "3" {
+        crate::uncensor::local_liked_tracks_timed()
     } else {
-        tracks_by_ids(&local_ids, token).unwrap_or_default()
+        Vec::new()
     };
-    let mut seen: HashSet<String> = out.iter().map(|t| t.id.clone()).collect();
-    for track in result(&v)["tracks"].as_array().into_iter().flatten().filter_map(|item| parse_track(&item["track"])) {
-        if seen.insert(track.id.clone()) {
-            out.push(track);
+    let mut seen_local: HashSet<String> = local_timed.iter().map(|(id, _)| id.clone()).collect();
+    for (id, ts) in crate::uncensor::local_playlist_tracks_timed(&playlist.owner, &playlist.kind) {
+        if seen_local.insert(id.clone()) {
+            local_timed.push((id, ts));
         }
     }
-    Ok(out)
+    let local_ids: Vec<String> = local_timed.iter().map(|(id, _)| id.clone()).collect();
+    let local_ts: HashMap<String, u64> = local_timed.into_iter().collect();
+    let local_items: Vec<(Track, u64)> = if local_ids.is_empty() {
+        Vec::new()
+    } else {
+        tracks_by_ids(&local_ids, token)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|t| local_ts.get(&t.id).map(|ts| (t, *ts)))
+            .collect()
+    };
+    let remote_items: Vec<(Track, Option<u64>)> = result(&v)["tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let track = parse_track(&item["track"])?;
+            let ts = parse_iso_epoch_sec(&item["timestamp"]).or_else(|| parse_iso_epoch_sec(&item["addedAt"]));
+            Some((track, ts))
+        })
+        .collect();
+    Ok(merge_timed_playlist(local_items, remote_items, playlist.kind == "3", |t| &t.id))
 }
 
 fn parse_sequence(v: &Value) -> Vec<Track> {
@@ -1329,6 +1523,7 @@ pub struct Artist {
     pub cover: Option<String>,
     pub listeners: u64,
     pub popular: Vec<Track>,
+    pub extra_tracks: Vec<Track>,
     pub albums: Vec<Card>,
     pub also: Vec<Card>,
     pub similar: Vec<Card>,
@@ -1476,6 +1671,7 @@ fn parse_artist(v: &Value) -> Option<Artist> {
         cover: cover_uri(artist),
         listeners: v["stats"]["lastMonthListeners"].as_u64().unwrap_or(0),
         popular: v["popularTracks"].as_array().into_iter().flatten().filter_map(parse_track).collect(),
+        extra_tracks: Vec::new(),
         albums: parse_cards(&v["albums"], album_card),
         also: parse_cards(&v["alsoAlbums"], album_card),
         similar: parse_cards(&v["similarArtists"], artist_card),
@@ -1708,6 +1904,7 @@ fn catalog_artist(id: &str, token: &str) -> Option<Artist> {
         cover: cover_uri(&raw),
         listeners: 0,
         popular,
+        extra_tracks: Vec::new(),
         albums,
         also: Vec::new(),
         similar: Vec::new(),
@@ -1759,10 +1956,16 @@ pub fn artist(id: &str, token: &str) -> Result<Artist, String> {
     if let Ok(v) = get(&format!("artists/{id}/familiar-you"), &[("waveTracksLimit", &limit), ("collectionTracksLimit", &limit), ("collectionAlbumsLimit", "0")], token) {
         (artist.familiar_collection, artist.familiar_wave) = parse_familiar(result(&v));
     }
-    // Как в Tune Client: добавленные в профиль треки — в начало популярных, альбомы — в начало альбомов.
+    // Не родные треки (из FckCensor и Tune Catalog) не засоряют «Популярные треки»,
+    // а идут в отдельный блок «Добавленные треки» и во «Все треки».
     let (tracks, albums) = crate::uncensor::artist_inserts(id);
-    if let Ok(found) = tracks_by_ids(&tracks, token).map(|found| found.into_iter().filter(|track| !artist.popular.iter().any(|known| known.id == track.id)).collect::<Vec<_>>()) {
-        artist.popular.splice(0..0, found);
+    if !tracks.is_empty() {
+        if let Ok(found) = tracks_by_ids(&tracks, token) {
+            artist.extra_tracks = found
+                .into_iter()
+                .filter(|track| !artist.popular.iter().any(|known| known.id == track.id))
+                .collect();
+        }
     }
     if let Ok(found) = albums_by_ids(&albums, token).map(|found| found.into_iter().map(|(card, _)| card).filter(|card| !artist.albums.iter().any(|known| known.id == card.id)).collect::<Vec<_>>()) {
         artist.albums.splice(0..0, found);
@@ -3076,6 +3279,7 @@ pub enum HistoryFrom {
     /// «Слушали вперемешку».
     Other,
     Search,
+    Catalog,
     Wave { title: String, seeds: Vec<String> },
     Playlist(Playlist),
     Album(String),
@@ -3160,11 +3364,197 @@ fn split_history(mut parts: Vec<HistoryPart>, limit: usize) -> (Vec<HistoryPart>
     (head, parts)
 }
 
+fn epoch_to_local_date(epoch_sec: u64) -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+        let mut st = windows_sys::Win32::Foundation::SYSTEMTIME {
+            wYear: 0, wMonth: 0, wDayOfWeek: 0, wDay: 0,
+            wHour: 0, wMinute: 0, wSecond: 0, wMilliseconds: 0,
+        };
+        // SAFETY: передаём корректный указатель в GetLocalTime.
+        unsafe { GetLocalTime(&mut st) };
+        if st.wYear > 0 {
+            let utc_now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
+            let local_now = days_from_civil(st.wYear as i64, st.wMonth as i64, st.wDay as i64) * 86_400
+                + st.wHour as i64 * 3600 + st.wMinute as i64 * 60 + st.wSecond as i64;
+            let diff = local_now - utc_now;
+            let offset_secs = ((diff + if diff >= 0 { 450 } else { -450 }) / 900) * 900;
+            let shifted = (epoch_sec as i64).saturating_add(offset_secs).max(0) as u64;
+            return timestamp(shifted.saturating_mul(1000)).chars().take(10).collect();
+        }
+    }
+    timestamp(epoch_sec.saturating_mul(1000)).chars().take(10).collect()
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn history_day_num(date: &str) -> Option<i64> {
+    let mut parts = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (Some(Some(y)), Some(Some(m)), Some(Some(d))) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    Some(days_from_civil(y, m, d))
+}
+
+fn merge_catalog_history(
+    remote: Vec<HistoryPart>,
+    catalog: &[(String, u64)],
+    remote_times: &HashMap<String, u64>,
+    to_date: impl Fn(u64) -> String,
+) -> Vec<HistoryPart> {
+    if catalog.is_empty() && remote_times.is_empty() {
+        return remote;
+    }
+
+    struct RemoteItem {
+        id: String,
+        raw_date: String,
+        date: String,
+        from: HistoryFrom,
+        min_ts: Option<u64>,
+    }
+
+    let mut effective_remote_times = remote_times.clone();
+    let mut remote_raw_days: HashMap<String, Vec<Option<i64>>> = HashMap::new();
+    for (raw_date, _, ids) in &remote {
+        let day = if raw_date.is_empty() { None } else { history_day_num(raw_date) };
+        for id in ids {
+            remote_raw_days.entry(id.clone()).or_default().push(day);
+        }
+    }
+
+    let mut matched_in_remote = HashSet::new();
+    for (cat_id, cat_ts) in catalog {
+        if let Some(days) = remote_raw_days.get(cat_id) {
+            let cat_day = history_day_num(&to_date(*cat_ts));
+            let matches_day = days.iter().any(|rd| match (rd, cat_day) {
+                (Some(r), Some(c)) => (c - r).abs() <= 1,
+                _ => true,
+            });
+            if matches_day {
+                matched_in_remote.insert(cat_id.clone());
+                effective_remote_times
+                    .entry(cat_id.clone())
+                    .and_modify(|cur| *cur = (*cur).max(*cat_ts))
+                    .or_insert(*cat_ts);
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut used_ts = HashSet::new();
+    for (raw_date, from, ids) in remote {
+        for id in ids {
+            let local_ts = if used_ts.insert(id.clone()) {
+                effective_remote_times.get(&id).copied().filter(|ts| {
+                    raw_date.is_empty() || match (history_day_num(&raw_date), history_day_num(&to_date(*ts))) {
+                        (Some(rd), Some(ld)) => (ld - rd).abs() <= 1,
+                        _ => true,
+                    }
+                })
+            } else {
+                None
+            };
+            let date = match local_ts {
+                Some(ts) => to_date(ts),
+                None => raw_date.clone(),
+            };
+            items.push(RemoteItem { id, raw_date: raw_date.clone(), date, from: from.clone(), min_ts: local_ts });
+        }
+    }
+
+    // В пределах одной серверной вкладки трек выше не мог звучать раньше трека ниже: протягиваем нижнюю оценку времени.
+    let mut carry: Option<(String, u64)> = None;
+    for item in items.iter_mut().rev() {
+        if let Some((ref cur_day, cur_ts)) = carry {
+            if !item.raw_date.is_empty() && item.raw_date == *cur_day {
+                let best = item.min_ts.map_or(cur_ts, |t| t.max(cur_ts));
+                item.min_ts = Some(best);
+                if item.date.is_empty() || to_date(best) > item.date {
+                    item.date = to_date(best);
+                }
+            }
+        }
+        if let Some(t) = item.min_ts {
+            carry = Some((item.raw_date.clone(), t));
+        } else if carry.as_ref().is_some_and(|(d, _)| d != &item.raw_date) {
+            carry = None;
+        }
+    }
+
+    let mut sorted_cat: Vec<(String, u64, String)> = catalog
+        .iter()
+        .filter(|(id, _)| !matched_in_remote.contains(id))
+        .map(|(id, ts)| (id.clone(), *ts, to_date(*ts)))
+        .collect();
+    sorted_cat.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut out: Vec<HistoryPart> = Vec::new();
+    let mut seen_by_day: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut push = |date: String, from: HistoryFrom, id: String| {
+        if !seen_by_day.entry(date.clone()).or_default().insert(id.clone()) {
+            return;
+        }
+        if let Some((last_date, last_from, last_ids)) = out.last_mut() {
+            if *last_date == date && *last_from == from {
+                last_ids.push(id);
+                return;
+            }
+        }
+        out.push((date, from, vec![id]));
+    };
+
+    let (mut ci, mut ri) = (0usize, 0usize);
+    while ci < sorted_cat.len() && ri < items.len() {
+        let cat_ts = sorted_cat[ci].1;
+        let cat_date = &sorted_cat[ci].2;
+        let take_remote = match items[ri].min_ts {
+            Some(rt) => rt > cat_ts,
+            None => !items[ri].date.is_empty() && items[ri].date.as_str() >= cat_date.as_str(),
+        };
+        if take_remote {
+            let item = &items[ri];
+            push(item.date.clone(), item.from.clone(), item.id.clone());
+            ri += 1;
+        } else {
+            push(sorted_cat[ci].2.clone(), HistoryFrom::Catalog, sorted_cat[ci].0.clone());
+            ci += 1;
+        }
+    }
+    while ci < sorted_cat.len() {
+        push(sorted_cat[ci].2.clone(), HistoryFrom::Catalog, sorted_cat[ci].0.clone());
+        ci += 1;
+    }
+    while ri < items.len() {
+        let item = &items[ri];
+        push(item.date.clone(), item.from.clone(), item.id.clone());
+        ri += 1;
+    }
+    out
+}
+
 /// Вся история за раз: и номера треков, и откуда слушали (`fullModelsCount` — сведения о местах).
 /// Сведения о треках — только для первых `limit`, остальное в `rest`.
 pub fn history(limit: usize, token: &str) -> Result<History, String> {
+    crate::uncensor::seed_synced_play_times();
+    sync_pull_if_stale(15);
+    let catalog = crate::uncensor::local_history();
+    let mut remote_times = crate::uncensor::play_times();
+    for (id, ts) in crate::uncensor::synced_play_times() {
+        remote_times.entry(id).and_modify(|cur| *cur = (*cur).max(ts)).or_insert(ts);
+    }
     let v = get("music-history", &[("fullModelsCount", "400")], token)?;
-    history_more(parse_history(result(&v)), limit, token)
+    let remote = parse_history(result(&v));
+    let merged = merge_catalog_history(remote, &catalog, &remote_times, epoch_to_local_date);
+    history_more(merged, limit, token)
 }
 
 /// Следующие `limit` треков из ещё не загруженного остатка истории.
@@ -3886,7 +4276,15 @@ pub fn after_track(from: &str, types: &str, prev: &str, next: &str, token: &str)
 
 pub fn availability(ids: &[String], token: &str) -> Result<Vec<(String, bool)>, String> {
     let mut found = Vec::new();
-    for part in ids.chunks(100) {
+    let mut remote_ids = Vec::new();
+    for id in ids {
+        if crate::uncensor::file(id).is_some() {
+            found.push((id.clone(), true));
+        } else if !crate::uncensor::is_synthetic_track_id(id) {
+            remote_ids.push(id.as_str());
+        }
+    }
+    for part in remote_ids.chunks(100) {
         let v = post(&format!("availability/tracks?trackIds={}", part.join("%2C")), "application/json", String::new(), token)?;
         found.extend(v["result"]["availabilities"].as_array().into_iter().flatten().filter_map(|item| Some((id_text(&item["trackId"])?, item["available"].as_bool()?))));
     }
@@ -4885,5 +5283,98 @@ mod tests {
         assert_eq!((t.id.as_str(), t.artists.as_str(), t.cover), ("5", "A, B", None));
         let v: Value = serde_json::from_str(r#"{"id":"abc","title":"T"}"#).unwrap();
         assert_eq!(parse_track(&v).unwrap().id, "abc");
+    }
+
+    #[test]
+    fn merges_catalog_history_by_date_with_same_day_dedup() {
+        let remote = vec![
+            ("2026-11-28".to_string(), HistoryFrom::Search, vec!["100".to_string(), "200".to_string()]),
+            ("2026-11-27".to_string(), HistoryFrom::Other, vec!["555".to_string(), "300".to_string()]),
+        ];
+        let catalog = vec![
+            ("9000000046".to_string(), 200),
+            ("555".to_string(), 190),
+            ("200".to_string(), 150),
+            ("9000000099".to_string(), 50),
+        ];
+        let mut remote_times = HashMap::new();
+        // Трек 200 слушали позже 9000000046, а 100 стоит выше 200 в том же дне (нижняя оценка протягивается вверх).
+        remote_times.insert("200".to_string(), 250);
+        let merged = merge_catalog_history(remote, &catalog, &remote_times, |ts| {
+            if ts >= 150 { "2026-11-28".to_string() } else { "2026-11-26".to_string() }
+        });
+        assert_eq!(merged.len(), 5);
+        assert_eq!(merged[0], ("2026-11-28".to_string(), HistoryFrom::Search, vec!["100".to_string(), "200".to_string()]));
+        assert_eq!(merged[1], ("2026-11-28".to_string(), HistoryFrom::Catalog, vec!["9000000046".to_string()]));
+        assert_eq!(merged[2], ("2026-11-28".to_string(), HistoryFrom::Other, vec!["555".to_string()]));
+        assert_eq!(merged[3], ("2026-11-27".to_string(), HistoryFrom::Other, vec!["300".to_string()]));
+        assert_eq!(merged[4], ("2026-11-26".to_string(), HistoryFrom::Catalog, vec!["9000000099".to_string()]));
+
+        // Кросс-девайсная синхронизация и полуночный сдвиг МСК -> местное время (+05):
+        // Без локальных меток того же дня трек Яндекса без времени встаёт выше каталога (tie-breaker >=),
+        // а подменённый трек 555 и remote_times сдвигают серую вкладку "2026-11-28" на "2026-11-29".
+        let cross_remote = vec![
+            ("2026-11-28".to_string(), HistoryFrom::Search, vec!["100".to_string(), "200".to_string()]),
+        ];
+        let mut synced_times = HashMap::new();
+        synced_times.insert("200".to_string(), 400);
+        let shifted = merge_catalog_history(
+            cross_remote.clone(),
+            &[("9000000046".to_string(), 300)],
+            &synced_times,
+            |ts| if ts >= 300 { "2026-11-29".to_string() } else { "2026-11-28".to_string() },
+        );
+        assert_eq!(shifted[0], ("2026-11-29".to_string(), HistoryFrom::Search, vec!["100".to_string(), "200".to_string()]));
+        assert_eq!(shifted[1], ("2026-11-29".to_string(), HistoryFrom::Catalog, vec!["9000000046".to_string()]));
+
+        // Для одного и того же дня без точной метки Яндекс идёт перед каталогом (>=).
+        let tied = merge_catalog_history(
+            vec![("2026-11-28".to_string(), HistoryFrom::Search, vec!["100".to_string()])],
+            &[("9000000046".to_string(), 200)],
+            &HashMap::new(),
+            |_| "2026-11-28".to_string(),
+        );
+        assert_eq!(tied[0].2, vec!["100".to_string()]);
+        assert_eq!(tied[1].2, vec!["9000000046".to_string()]);
+    }
+
+    #[test]
+    fn merges_likes_and_playlists_chronologically_with_timestamps() {
+        assert_eq!(parse_iso_epoch_sec(&json!("2026-11-28T10:00:00Z")), Some(1_795_860_000));
+        assert_eq!(parse_iso_epoch_sec(&json!("2026-11-28T13:00:00.500+03:00")), Some(1_795_860_000));
+        assert_eq!(parse_iso_epoch_sec(&json!("2026-11-28T05:00:00-05:00")), Some(1_795_860_000));
+        assert_eq!(parse_iso_epoch_sec(&json!(1_795_860_000_000u64)), Some(1_795_860_000));
+
+        // Новый лайк Яндекса (2000) должен встать ВЫШЕ старого лайка каталога (1000),
+        // а старый лайк Яндекса (500) — НИЖЕ.
+        let merged_likes = merge_timed_desc(
+            vec![("9000000001".to_string(), 1000)],
+            vec![
+                ("100".to_string(), Some(2000)),
+                ("200".to_string(), None),
+                ("300".to_string(), Some(500)),
+            ],
+            |id| id.as_str(),
+        );
+        assert_eq!(merged_likes, vec!["100", "200", "9000000001", "300"]);
+
+        // Обычный плейлист, где сервер отдаёт треки в хронологическом порядке (от старых к новым).
+        let merged_asc = merge_timed_playlist(
+            vec![("9000000002".to_string(), 1500), ("9000000001".to_string(), 500)],
+            vec![("10".to_string(), Some(1000)), ("20".to_string(), Some(2000))],
+            false,
+            |id| id.as_str(),
+        );
+        assert_eq!(merged_asc, vec!["9000000001", "10", "9000000002", "20"]);
+    }
+
+    #[test]
+    fn keeps_popular_clean_and_appends_extra_in_artist_all_tracks() {
+        let mk = |id: &str| parse_track(&json!({ "id": id, "title": id })).unwrap();
+        let remote = vec![mk("100"), mk("200")];
+        let extra = vec![mk("200"), mk("9000000001"), mk("300")];
+        let merged = merge_artist_all_tracks(remote, extra);
+        let ids: Vec<&str> = merged.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["100", "200", "9000000001", "300"]);
     }
 }

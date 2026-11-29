@@ -2,6 +2,7 @@
 
 mod api;
 mod anim;
+mod audio_profile;
 mod clips;
 mod concerts;
 mod sync;
@@ -1273,6 +1274,7 @@ struct App {
     familiar_wave: bool,
     /// «Знакомо вам» раскрыто целиком, а не первые пять треков.
     familiar_all: bool,
+    extra_tracks_all: bool,
     searching: bool,
     search_id: u64,
     uid: Option<String>,
@@ -1789,6 +1791,8 @@ enum Message {
     /// «Показать все» / «Свернуть» у «Знакомо вам».
     FamiliarAll(bool),
     FamiliarPlay(usize),
+    ExtraTracksAll(bool),
+    ExtraTrackPlay(usize),
     /// Дизлайк исполнителя на открытой странице или его снятие.
     ArtistDislike,
     ArtistDisliked(bool, Result<(), String>),
@@ -2220,6 +2224,7 @@ impl App {
             dislikes_artists: false,
             familiar_wave: false,
             familiar_all: false,
+            extra_tracks_all: false,
             searching: false,
             search_id: 0,
             uid: None,
@@ -2752,11 +2757,15 @@ impl App {
     /// Недоступные треки пропускаются.
     fn next_index(&self) -> Option<usize> {
         let index = self.current?;
-        let open = |i: &usize| self.queue.get(*i).is_some_and(|track| !track.unavailable);
+        let open = |i: &usize| self.queue.get(*i).is_some_and(Self::is_track_playable);
         if let Some(next) = (index + 1..self.queue.len()).find(open) {
             return Some(next);
         }
         (self.repeat == Repeat::All && !self.wave_queue).then(|| (0..=index).find(open)).flatten()
+    }
+
+    fn is_track_playable(track: &Track) -> bool {
+        !track.unavailable || uncensor::file(&track.id).is_some()
     }
 
     fn row_count(&self, section: Section) -> usize {
@@ -2801,6 +2810,13 @@ impl App {
         let Some(artist) = &self.artist else { return Task::none() };
         let shown = if self.familiar_all { usize::MAX } else { FAMILIAR_SHOWN };
         let jobs = self.familiar_tracks(artist).iter().take(shown).filter_map(|t| Some((t.id.clone(), t.cover.clone()?))).collect();
+        self.fetch_cover_jobs(jobs, "100x100")
+    }
+
+    fn artist_extra_covers(&self) -> Task<Message> {
+        let Some(artist) = &self.artist else { return Task::none() };
+        let shown = if self.extra_tracks_all { usize::MAX } else { FAMILIAR_SHOWN };
+        let jobs = artist.extra_tracks.iter().take(shown).filter_map(|t| Some((t.id.clone(), t.cover.clone()?))).collect();
         self.fetch_cover_jobs(jobs, "100x100")
     }
 
@@ -3456,12 +3472,30 @@ impl App {
     /// Волне важно знать, что с треком стало. Ошибка здесь музыке не мешает.
     /// Без сети отзыв откладывается на диск и уходит пачкой, когда связь вернётся.
     fn feedback(&self, kind: &'static str, track: Option<&Track>, played: Option<f32>) {
-        let (Some(session), Some(token)) = (self.wave.clone(), self.token()) else { return };
-        // Реакции в волне — вкус по исполнителям для удалённых треков.
+        // Реакции меняют локальный профиль вкуса по трекам, ID и именам артистов (и вне волны тоже).
         if let Some(track) = track {
-            let artists: Vec<String> = track.artist_list.iter().map(|(_, id)| id.clone()).filter(|id| !id.is_empty() && !uncensor::is_synthetic_artist_id(id)).collect();
-            taste::react(kind, &artists, played, track.duration.as_secs_f32());
+            let artists: Vec<String> = track
+                .artist_list
+                .iter()
+                .map(|(_, id)| id.clone())
+                .filter(|id| !id.is_empty() && !uncensor::is_synthetic_artist_id(id))
+                .collect();
+            let artist_names: Vec<String> = track
+                .artist_list
+                .iter()
+                .map(|(name, _)| name.clone())
+                .filter(|name| !name.is_empty())
+                .collect();
+            taste::react_track(
+                kind,
+                &track.id,
+                &artists,
+                &artist_names,
+                played,
+                track.duration.as_secs_f32(),
+            );
         }
+        let (Some(session), Some(token)) = (self.wave.clone(), self.token()) else { return };
         if track.is_some_and(|t| uncensor::is_synthetic_track_id(&t.id)) {
             return;
         }
@@ -3908,6 +3942,11 @@ impl App {
     fn restore_queue(&mut self, saved: session::Saved) -> Task<Message> {
         self.session_key = Some(queue_key(&saved.tracks, &saved.title));
         self.queue = saved.tracks;
+        for track in &mut self.queue {
+            if uncensor::file(&track.id).is_some() {
+                track.unavailable = false;
+            }
+        }
         self.queue_from = Self::queue_from_saved(&saved.from);
         self.current = Some(saved.current);
         self.position = saved.position;
@@ -3962,8 +4001,8 @@ impl App {
 
     fn play(&mut self, index: usize) -> Task<Message> {
         // На недоступный трек попадают перемешиванием или сменой очереди: играет следующий доступный.
-        if self.queue.get(index).is_some_and(|track| track.unavailable) {
-            return match (index + 1..self.queue.len()).find(|&i| !self.queue[i].unavailable) {
+        if self.queue.get(index).is_some_and(|track| !Self::is_track_playable(track)) {
+            return match (index + 1..self.queue.len()).find(|&i| Self::is_track_playable(&self.queue[i])) {
                 Some(next) => self.play(next),
                 None => self.notify(UNAVAILABLE.to_string()),
             };
@@ -4064,19 +4103,19 @@ impl App {
         let start = Task::perform(
             background(move || {
                 if let Some((path, codec, sound)) = local.filter(|(path, _, _)| path.exists()) {
-                    player.play_file(generation, &path, &codec)?;
+                    player.play_file_for(generation, Some(&id), &path, &codec)?;
                     return Ok(sound);
                 }
                 if preview {
                     let info = api::file_info(&id, SMART_PREVIEW, &token)?;
-                    player.play(generation, &info)?;
+                    player.play_for(generation, Some(&id), &info)?;
                     return Ok(info.sound());
                 }
-                if let Some(started) = player.play_prepared(generation, &preload_key(&id, quality)) {
+                if let Some(started) = player.play_prepared_for(generation, Some(&id), &preload_key(&id, quality)) {
                     return started;
                 }
                 let info = api::file_info(&id, quality.code(), &token)?;
-                player.play(generation, &info)?;
+                player.play_for(generation, Some(&id), &info)?;
                 Ok(info.sound())
             }),
             move |result| Message::Started(generation, result),
@@ -4143,15 +4182,61 @@ impl App {
         });
     }
 
-    /// Свой трек для новой пачки волны, как в Tune Client: иногда, не две пачки подряд и без
-    /// повторов в одной волне. Первая пачка задаёт начало волны — её не трогаем.
+    /// Свой загруженный (UGC) трек для новой пачки волны: учитывает текущее настроение/бас волны и вкус.
     fn own_wave_pick(&mut self, known: &HashSet<String>) -> Option<Track> {
         if !self.own_in_wave || std::mem::take(&mut self.own_wave_last) || random_seed() % 100 >= OWN_WAVE_CHANCE {
             return None;
         }
-        let pool: Vec<&Track> = self.own_wave.iter().filter(|track| !self.own_wave_used.contains(&track.id) && !known.contains(&track.id)).collect();
-        let track = (*pool.get(random_seed() as usize % pool.len().max(1))?).clone();
+        let ctx = self.wave_context();
+        if ctx.blocked_wave {
+            return None;
+        }
+        if let Some(token) = self.token() {
+            let need_profile: Vec<String> = self
+                .own_wave
+                .iter()
+                .filter(|track| audio_profile::get(&track.id).is_none())
+                .map(|track| track.id.clone())
+                .collect();
+            audio_profile::ensure_analyzed(need_profile, token);
+        }
+        let recent_ids = self.recent_wave_artists();
+        let recent_names = self.recent_wave_artist_names();
+        let liked = taste::liked_artists();
+        let history_ids = self.known_history_ids();
+        let candidates: Vec<(&Track, f64)> = self
+            .own_wave
+            .iter()
+            .filter(|track| {
+                !self.own_wave_used.contains(&track.id)
+                    && !known.contains(&track.id)
+                    && !self.disliked.contains(&track.id)
+                    && !taste::played(&track.id)
+            })
+            .filter_map(|track| {
+                let artists: Vec<String> = track.artist_list.iter().map(|(_, id)| id.clone()).filter(|id| !id.is_empty()).collect();
+                let artist_names: Vec<String> = track.artist_list.iter().map(|(name, _)| name.clone()).filter(|n| !n.is_empty()).collect();
+                let score = taste::score_wave_candidate(
+                    &track.id,
+                    &artists,
+                    &artist_names,
+                    self.liked_set.contains(&track.id),
+                    history_ids.contains(&track.id),
+                    true,
+                    audio_profile::get(&track.id),
+                    &ctx,
+                    &recent_ids,
+                    &recent_names,
+                    &liked,
+                )?;
+                (score >= taste::WAVE_PASS).then_some((track, score))
+            })
+            .collect();
+        let scores: Vec<f64> = candidates.iter().map(|(_, score)| *score).collect();
+        let at = taste::pick_weighted(&scores, (random_seed() % 1_000_000) as f64 / 1_000_000.0)?;
+        let track = candidates[at].0.clone();
         self.own_wave_used.insert(track.id.clone());
+        taste::mark_played(&track.id);
         self.own_wave_last = true;
         Some(Track { batch: None, ..track })
     }
@@ -4178,10 +4263,34 @@ impl App {
         Task::batch([own, restored, self.wave_refill_batch()])
     }
 
-    /// Исполнители последних треков волны.
+    /// Исполнители последних треков волны (ID и нормализованные имена).
     fn recent_wave_artists(&self) -> HashSet<String> {
         let end = self.queue.len();
         self.queue[end.saturating_sub(RECENT_WAVE)..].iter().flat_map(|track| track.artist_list.iter().map(|(_, id)| id.clone())).filter(|id| !id.is_empty()).collect()
+    }
+
+    fn recent_wave_artist_names(&self) -> HashSet<String> {
+        let end = self.queue.len();
+        self.queue[end.saturating_sub(RECENT_WAVE)..]
+            .iter()
+            .flat_map(|track| track.artist_list.iter().map(|(name, _)| name.trim().to_lowercase().replace('ё', "е")))
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    fn wave_context(&self) -> taste::WaveContext {
+        let end = self.queue.len();
+        let recent = &self.queue[end.saturating_sub(8)..];
+        let asked = self.wave_asked(&self.wave_base);
+        taste::WaveContext::from_wave(&asked, recent)
+    }
+
+    fn known_history_ids(&self) -> HashSet<String> {
+        self.history_tracks
+            .iter()
+            .map(|t| t.id.clone())
+            .chain(uncensor::local_history().into_iter().map(|(id, _)| id))
+            .collect()
     }
 
     /// Удалённые треки с версией без цензуры: какие из треков списка FckCensor Яндекс закрыл.
@@ -4239,25 +4348,72 @@ impl App {
         )
     }
 
-    /// Удалённый трек для новой пачки волны, как в Tune Client: не чаще одного на 10–15 треков,
-    /// только с оценкой по вкусу от `taste::WAVE_PASS` и без повторов неделю.
+    /// Удалённый трек или трек из Tune Catalog для новой пачки волны: не чаще одного на 10–15 треков,
+    /// по вкусу, настроению волны и без повторов неделю.
     fn restored_pick(&mut self, known: &HashSet<String>, count: usize) -> Option<Track> {
-        if !self.restored_in_wave || !uncensor::enabled() || self.restored_wave.is_empty() {
+        if !self.restored_in_wave || (!uncensor::enabled() && !uncensor::catalog_enabled()) {
             return None;
         }
         self.restored_gap = self.restored_gap.saturating_sub(count);
         if self.restored_gap > 0 {
             return None;
         }
-        let recent = self.recent_wave_artists();
+        let ctx = self.wave_context();
+        if ctx.blocked_wave {
+            return None;
+        }
+        let mut pool: Vec<Track> = Vec::new();
+        let mut seen = HashSet::new();
+        if uncensor::enabled() {
+            for track in &self.restored_wave {
+                if seen.insert(track.id.clone()) {
+                    pool.push(track.clone());
+                }
+            }
+        }
+        if uncensor::catalog_enabled() {
+            for id in uncensor::catalog_wave_track_ids() {
+                if seen.insert(id.clone()) {
+                    if let Some(track) = api::catalog_track(&id) {
+                        pool.push(track);
+                    }
+                }
+            }
+        }
+        if pool.is_empty() {
+            return None;
+        }
+        if let Some(token) = self.token() {
+            let need_profile: Vec<String> = pool
+                .iter()
+                .filter(|track| audio_profile::get(&track.id).is_none())
+                .map(|track| track.id.clone())
+                .collect();
+            audio_profile::ensure_analyzed(need_profile, token);
+        }
+        let recent_ids = self.recent_wave_artists();
+        let recent_names = self.recent_wave_artist_names();
         let liked = taste::liked_artists();
-        let candidates: Vec<(&Track, f64)> = self
-            .restored_wave
-            .iter()
+        let history_ids = self.known_history_ids();
+        let candidates: Vec<(Track, f64)> = pool
+            .into_iter()
             .filter(|track| !known.contains(&track.id) && !self.disliked.contains(&track.id) && uncensor::file(&track.id).is_some() && !taste::played(&track.id))
             .filter_map(|track| {
                 let artists: Vec<String> = track.artist_list.iter().map(|(_, id)| id.clone()).filter(|id| !id.is_empty()).collect();
-                let score = taste::score(&artists, self.liked_set.contains(&track.id), &recent, &liked)?;
+                let artist_names: Vec<String> = track.artist_list.iter().map(|(name, _)| name.clone()).filter(|n| !n.is_empty()).collect();
+                let score = taste::score_wave_candidate(
+                    &track.id,
+                    &artists,
+                    &artist_names,
+                    self.liked_set.contains(&track.id),
+                    history_ids.contains(&track.id),
+                    false,
+                    audio_profile::get(&track.id),
+                    &ctx,
+                    &recent_ids,
+                    &recent_names,
+                    &liked,
+                )?;
                 (score >= taste::WAVE_PASS).then_some((track, score))
             })
             .collect();
@@ -4296,7 +4452,7 @@ impl App {
         // В закрытом альбоме не играет ни один трек: очередь и играющий трек остаются как были.
         // Иначе очередь уже сменилась бы, номер играющего трека смотрел бы мимо неё — и
         // трекбар пропадал, хотя прежний трек играл дальше.
-        let playable = |track: &Track| !track.unavailable;
+        let playable = |track: &Track| Self::is_track_playable(track);
         let any = if self.shuffle { tracks.iter().any(playable) } else { tracks.iter().skip(index).any(playable) };
         if !any {
             return self.notify(UNAVAILABLE.to_string());
@@ -5074,6 +5230,21 @@ impl App {
         self.disliked.extend(uncensor::local_disliked_tracks());
         if let Some(profile) = &self.profile {
             offline::save_account(profile, &self.liked_ids, &self.disliked.iter().cloned().collect::<Vec<_>>());
+        }
+        for track in &mut self.queue {
+            if uncensor::file(&track.id).is_some() {
+                track.unavailable = false;
+            }
+        }
+        for track in &mut self.liked {
+            if uncensor::file(&track.id).is_some() {
+                track.unavailable = false;
+            }
+        }
+        if self.section == Section::History {
+            if let Some(token) = self.token() {
+                tasks.push(Task::perform(background(move || api::history(HISTORY_LIMIT, &token)), Message::HistoryLoaded));
+            }
         }
         if self.section == Section::Dislikes {
             if let (Some(uid), Some(token)) = (self.uid.clone(), self.token()) {
@@ -6030,6 +6201,17 @@ impl App {
                 self.queue_from = QueueFrom::Familiar(id);
                 return self.play_list(tracks, title, index);
             }
+            Message::ExtraTracksAll(all) => {
+                self.extra_tracks_all = all;
+                return self.artist_extra_covers();
+            }
+            Message::ExtraTrackPlay(index) => {
+                let Some(artist) = &self.artist else { return Task::none() };
+                let tracks = artist.extra_tracks.clone();
+                let (title, id) = (artist.name.clone(), artist.id.clone());
+                self.queue_from = QueueFrom::Artist(id);
+                return self.play_list(tracks, title, index);
+            }
             Message::DislikesTab(artists) => {
                 self.dislikes_artists = artists;
                 if artists {
@@ -6286,11 +6468,12 @@ impl App {
                         let jobs = main.into_iter().chain(artists).chain(albums).chain(release).chain(lists).chain(videos).chain(photos).collect();
                         self.familiar_wave = artist.familiar_collection.is_empty();
                         self.familiar_all = false;
+                        self.extra_tracks_all = false;
                         if let Some(modal) = artist.modal.clone().filter(|_| !self.unsafe_ok.contains(&format!("artist:{}", artist.id))) {
                             self.dialog = Some(Dialog::Unsafe(format!("artist:{}", artist.id), "К артисту", modal));
                         }
                         self.artist = Some(artist);
-                        let covers = Task::batch([self.fetch_cover_jobs(jobs, "300x300"), self.artist_familiar_covers(), clip_covers]);
+                        let covers = Task::batch([self.fetch_cover_jobs(jobs, "300x300"), self.artist_familiar_covers(), self.artist_extra_covers(), clip_covers]);
                         return match self.preview.clone() {
                             Some(Preview::Discography(_)) => {
                                 self.preview = None;
@@ -6418,8 +6601,12 @@ impl App {
                 let (Some(uid), Some(token)) = (self.uid.clone(), self.token()) else { return Task::none() };
                 let liked = !self.liked_set.contains(&track.id);
                 self.apply_like(&track, liked);
-                if self.queue.iter().any(|t| t.id == track.id) {
+                if self.wave.is_some() && self.queue.iter().any(|t| t.id == track.id) {
                     self.feedback(if liked { "like" } else { "unlike" }, Some(&track), None);
+                } else {
+                    let artists: Vec<String> = track.artist_list.iter().map(|(_, id)| id.clone()).filter(|id| !id.is_empty() && !uncensor::is_synthetic_artist_id(id)).collect();
+                    let artist_names: Vec<String> = track.artist_list.iter().map(|(name, _)| name.clone()).filter(|n| !n.is_empty()).collect();
+                    taste::react_track(if liked { "like" } else { "unlike" }, &track.id, &artists, &artist_names, None, track.duration.as_secs_f32());
                 }
                 let id = track.id.clone();
                 return Task::perform(background(move || api::set_liked(&uid, &id, liked, &token)), move |r| Message::LikeSaved(track.clone(), liked, r));
@@ -6680,7 +6867,18 @@ impl App {
                 self.save_settings();
             }
             Message::OwnWave(result) => match result {
-                Ok(tracks) => self.own_wave = tracks.into_iter().filter(|track| !track.unavailable).collect(),
+                Ok(tracks) => {
+                    self.own_wave = tracks.into_iter().filter(|track| !track.unavailable).collect();
+                    if let Some(token) = self.token() {
+                        let need_profile: Vec<String> = self
+                            .own_wave
+                            .iter()
+                            .filter(|track| audio_profile::get(&track.id).is_none())
+                            .map(|track| track.id.clone())
+                            .collect();
+                        audio_profile::ensure_analyzed(need_profile, token);
+                    }
+                }
                 Err(e) => api::log(&format!("Свои треки для волны: {e}")),
             },
             Message::UncensorToggle => {
@@ -7519,8 +7717,12 @@ impl App {
                     self.disliked.remove(&track.id);
                     self.disliked_list.retain(|t| t.id != track.id);
                 }
-                if self.queue.iter().any(|t| t.id == track.id) {
+                if self.wave.is_some() && self.queue.iter().any(|t| t.id == track.id) {
                     self.feedback(if disliked { "dislike" } else { "undislike" }, Some(&track), None);
+                } else {
+                    let artists: Vec<String> = track.artist_list.iter().map(|(_, id)| id.clone()).filter(|id| !id.is_empty() && !uncensor::is_synthetic_artist_id(id)).collect();
+                    let artist_names: Vec<String> = track.artist_list.iter().map(|(name, _)| name.clone()).filter(|n| !n.is_empty()).collect();
+                    taste::react_track(if disliked { "dislike" } else { "undislike" }, &track.id, &artists, &artist_names, None, track.duration.as_secs_f32());
                 }
                 let text = if disliked { "Трек больше не будет появляться в ваших рекомендациях" } else { "Теперь трек сможет появляться в ваших рекомендациях" };
                 let notice = self.notify(text.to_string());
@@ -8063,7 +8265,7 @@ impl App {
                 let found: HashMap<String, bool> = found.into_iter().collect();
                 for track in &mut self.queue {
                     if let Some(&open) = found.get(&track.id) {
-                        track.unavailable = !open;
+                        track.unavailable = !open && uncensor::file(&track.id).is_none();
                     }
                 }
             }
@@ -8469,6 +8671,12 @@ impl App {
                         self.listen_tick = Some(Instant::now());
                         if let Some(listen) = self.listen.as_mut().filter(|listen| listen.started.is_none()) {
                             listen.started = Some(api::now_stamp());
+                            uncensor::record_play_time(&listen.track);
+                            if uncensor::catalog_enabled()
+                                && (uncensor::is_synthetic_track_id(&listen.track) || uncensor::is_catalog_track(&listen.track))
+                            {
+                                let _ = uncensor::record_local_history(&listen.track);
+                            }
                             let report = listen.report(0.0, None, true);
                             self.send_plays(vec![report]);
                         }
@@ -8528,7 +8736,7 @@ impl App {
                     self.seeking = Some(0.0);
                     return self.update(Message::SeekDone);
                 }
-                if let Some(i) = self.current.and_then(|i| (0..i).rev().find(|&at| !self.queue[at].unavailable)) {
+                if let Some(i) = self.current.and_then(|i| (0..i).rev().find(|&at| Self::is_track_playable(&self.queue[at]))) {
                     self.skip_feedback();
                     self.change_reason = Some("back_skip");
                     return self.play(i);
@@ -10419,6 +10627,7 @@ impl App {
         let (kind, target): (&'static str, Option<(String, Message)>) = match &block.from {
             api::HistoryFrom::Other => ("Слушали вперемешку", None),
             api::HistoryFrom::Search => ("Результаты поиска", None),
+            api::HistoryFrom::Catalog => ("Каталог Tune", None),
             api::HistoryFrom::Wave { title, seeds } => {
                 let open = Message::WaveStartSeeds(seeds.clone(), Some(title.clone()));
                 if title == "Моя волна" { ("", Some((title.clone(), open))) } else { ("Моя волна", Some((title.clone(), open))) }
@@ -11710,6 +11919,15 @@ impl App {
         if !artist.albums.is_empty() {
             let albums = self.shelf("artist:albums", "Альбомы", Some(Message::DiscographyOpen(false)), artist.albums.len(), |shown| self.album_cards(&artist.albums[shown], ALBUM_COVER, false, open_album));
             page = page.push(Space::new().height(8)).push(albums);
+        }
+        if !artist.extra_tracks.is_empty() {
+            let shown = if self.extra_tracks_all { artist.extra_tracks.len() } else { FAMILIAR_SHOWN };
+            page = page.push(Space::new().height(8)).push(block("Добавленные треки"));
+            page = page.push(artist.extra_tracks.iter().take(shown).enumerate().fold(column![], |list, (index, track)| list.push(self.view_track_row(Message::ExtraTrackPlay(index), track))));
+            if artist.extra_tracks.len() > FAMILIAR_SHOWN {
+                let label = if self.extra_tracks_all { "Свернуть".to_string() } else { format!("Показать все {}", artist.extra_tracks.len()) };
+                page = page.push(shine(button(text(label).color(ui::c().text)).padding([7, 16]).style(ui::secondary).on_press(Message::ExtraTracksAll(!self.extra_tracks_all)), 18.0));
+            }
         }
         if !artist.playlists.is_empty() {
             let lists = self.shelf("artist:playlists", "Плейлисты", None, artist.playlists.len(), |shown| self.home_cards(&artist.playlists[shown]));
