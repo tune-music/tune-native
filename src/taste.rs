@@ -37,6 +37,51 @@ pub enum Diversity {
     Popular,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaveLanguage {
+    Russian,
+    Foreign,
+    Instrumental,
+}
+
+impl WaveLanguage {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "russian" => Some(Self::Russian),
+            "foreign" => Some(Self::Foreign),
+            "instrumental" => Some(Self::Instrumental),
+            _ => None,
+        }
+    }
+}
+
+pub fn genre_family(code: &str) -> &'static str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "rusrock" | "rock" | "allrock" | "punk" | "indie" | "local-indie" | "metal"
+        | "alternative" | "postpunk" | "grunge" | "hardrock" | "hard-rock" | "progrock"
+        | "folkrock" | "newwave" | "stonerrock" => "rock",
+        "rap" | "rusrap" | "foreignrap" | "hiphop" | "hip-hop" | "trap" | "phonk" => "rap",
+        "pop" | "ruspop" | "dance" | "disco" | "kpop" | "estrada" | "rusestrada"
+        | "shanson" => "pop",
+        "electronics" | "electronic" | "house" | "techno" | "edm" | "dnb" | "trance"
+        | "dubstep" | "ambient" | "lofi" | "lo-fi" | "synthpop" | "idm" | "breakbeat" => {
+            "electronic"
+        }
+        "jazz" | "blues" | "soul" | "rnb" | "funk" => "jazz_soul",
+        "classical" | "neoclassical" | "soundtrack" | "instrumental" | "classic" => "classical",
+        "folk" | "rusfolk" | "ethnic" | "bard" => "folk",
+        _ => "other",
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CandidateMeta<'a> {
+    pub genres: &'a [String],
+    pub language: Option<&'a str>,
+    pub year: Option<u32>,
+    pub similar_artists: &'a [String],
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WaveContext {
     pub target_mood: Option<Mood>,
@@ -44,6 +89,15 @@ pub struct WaveContext {
     pub focus_artist: Option<String>,
     pub blocked_wave: bool,
     pub centroid: Option<AudioProfile>,
+    pub target_genres: HashSet<String>,
+    pub target_language: Option<WaveLanguage>,
+    pub target_epoch: Option<(u32, u32)>,
+    pub recent_genres: HashMap<String, f32>,
+    pub recent_genre_tracks: usize,
+    pub yandex_energy: Option<f32>,
+    pub yandex_bpm: Option<f32>,
+    pub repelled_artists: HashSet<String>,
+    pub repelled_genres: HashSet<String>,
 }
 
 impl WaveContext {
@@ -64,11 +118,25 @@ impl WaveContext {
                 "settingDiversity:favorite" => ctx.diversity = Diversity::Favorite,
                 "settingDiversity:discover" => ctx.diversity = Diversity::Discover,
                 "settingDiversity:popular" => ctx.diversity = Diversity::Popular,
-                "settingLanguage:without-words" => ctx.blocked_wave = true,
+                "settingLanguage:russian" => ctx.target_language = Some(WaveLanguage::Russian),
+                "settingLanguage:not-russian" => ctx.target_language = Some(WaveLanguage::Foreign),
+                "settingLanguage:without-words" => ctx.target_language = Some(WaveLanguage::Instrumental),
+                "epoch:seventies" => ctx.target_epoch = Some((1970, 1979)),
+                "epoch:eighties" => ctx.target_epoch = Some((1980, 1989)),
+                "epoch:nineties" => ctx.target_epoch = Some((1990, 1999)),
+                "epoch:twothousands" => ctx.target_epoch = Some((2000, 2009)),
+                "epoch:twenty-tens" => ctx.target_epoch = Some((2010, 2019)),
+                "epoch:twenty-twenties" => ctx.target_epoch = Some((2020, 2029)),
+                "epoch:new" => ctx.target_epoch = Some((2023, 2100)),
                 _ => {
                     if let Some(artist) = seed.strip_prefix("artist:") {
                         if !artist.is_empty() {
                             ctx.focus_artist = Some(artist.to_string());
+                        }
+                    } else if let Some(genre) = seed.strip_prefix("genre:") {
+                        let g = genre.trim().to_ascii_lowercase();
+                        if !g.is_empty() {
+                            ctx.target_genres.insert(g);
                         }
                     } else if seed.contains("children") || seed.contains("podcast") || seed.contains("audiobook") {
                         ctx.blocked_wave = true;
@@ -91,6 +159,39 @@ impl WaveContext {
             .filter_map(|t| audio_profile::get(&t.id))
             .collect();
         ctx.centroid = AudioProfile::average(&profiles);
+
+        let mut e_sum = 0.0f32;
+        let mut e_cnt = 0usize;
+        let mut b_sum = 0.0f32;
+        let mut b_cnt = 0usize;
+        for (idx, t) in recent_tracks.iter().enumerate() {
+            let recency = 0.6 + 0.4 * ((idx + 1) as f32 / recent_tracks.len().max(1) as f32);
+            if !t.genres.is_empty() {
+                ctx.recent_genre_tracks += 1;
+                for g in &t.genres {
+                    let code = g.trim().to_ascii_lowercase();
+                    if !code.is_empty() {
+                        *ctx.recent_genres.entry(code).or_insert(0.0) += recency;
+                    }
+                }
+            }
+            if let Some(wp) = t.wave_params {
+                if wp.energy.is_finite() {
+                    e_sum += wp.energy;
+                    e_cnt += 1;
+                }
+                if wp.bpm > 30.0 && wp.bpm < 240.0 {
+                    b_sum += wp.bpm;
+                    b_cnt += 1;
+                }
+            }
+        }
+        if e_cnt > 0 {
+            ctx.yandex_energy = Some((e_sum / e_cnt as f32).clamp(0.0, 1.0));
+        }
+        if b_cnt > 0 {
+            ctx.yandex_bpm = Some(b_sum / b_cnt as f32);
+        }
         ctx
     }
 }
@@ -327,7 +428,7 @@ pub fn score(artists: &[String], liked_track: bool, recent: &HashSet<String>, li
 }
 
 /// Расширенная оценка для волны: учитывает настроение и бас трека, настройку/характер волны,
-/// центроид последних треков, личную историю и оценки по треку/именам артистов.
+/// жанры, язык, эпоху, параметры Волны Яндекса, тембр, центроид и реакции в текущей сессии.
 #[allow(clippy::too_many_arguments)]
 pub fn score_wave_candidate(
     track_id: &str,
@@ -337,6 +438,7 @@ pub fn score_wave_candidate(
     in_history: bool,
     is_ugc: bool,
     profile: Option<AudioProfile>,
+    meta: &CandidateMeta<'_>,
     ctx: &WaveContext,
     recent_artists: &HashSet<String>,
     recent_names: &HashSet<String>,
@@ -353,12 +455,30 @@ pub fn score_wave_candidate(
             in_history,
             is_ugc,
             profile,
+            meta,
             ctx,
             recent_artists,
             recent_names,
             liked_artists,
         )
     })
+}
+
+fn genres_match_target(cand_genres: &[String], target_genres: &HashSet<String>) -> bool {
+    if cand_genres.is_empty() {
+        return false;
+    }
+    for g in cand_genres {
+        let code = g.trim().to_ascii_lowercase();
+        if target_genres.contains(&code) {
+            return true;
+        }
+        let fam = genre_family(&code);
+        if fam != "other" && target_genres.iter().any(|t| genre_family(t) == fam) {
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -372,6 +492,7 @@ fn score_wave_candidate_in(
     in_history: bool,
     is_ugc: bool,
     profile: Option<AudioProfile>,
+    meta: &CandidateMeta<'_>,
     ctx: &WaveContext,
     recent_artists: &HashSet<String>,
     recent_names: &HashSet<String>,
@@ -391,8 +512,37 @@ fn score_wave_candidate_in(
         let sim_artist = store
             .similar
             .get(focus)
-            .is_some_and(|(_, set)| artist_ids.iter().any(|id| set.contains(id)));
+            .is_some_and(|(_, set)| artist_ids.iter().any(|id| set.contains(id)))
+            || meta.similar_artists.iter().any(|id| id == focus);
         if !same_artist && !sim_artist {
+            return None;
+        }
+    }
+
+    if !ctx.target_genres.is_empty() && !genres_match_target(meta.genres, &ctx.target_genres) {
+        return None;
+    }
+
+    if let Some(target_lang) = ctx.target_language {
+        let cand_lang = meta.language.and_then(WaveLanguage::from_str);
+        match target_lang {
+            WaveLanguage::Instrumental => {
+                let acoustic_inst = profile.and_then(|p| p.vocal).is_some_and(|v| v < 0.22);
+                if cand_lang != Some(WaveLanguage::Instrumental) && !acoustic_inst {
+                    return None;
+                }
+            }
+            WaveLanguage::Russian | WaveLanguage::Foreign => {
+                if cand_lang != Some(target_lang) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    if let Some((min_year, max_year)) = ctx.target_epoch {
+        let y = meta.year?;
+        if y < min_year || y > max_year {
             return None;
         }
     }
@@ -440,6 +590,24 @@ fn score_wave_candidate_in(
         }
         mood_bonus += ((aff - 0.45) * 4.0) as f64;
     }
+
+    if let Some(ye) = ctx.yandex_energy {
+        if let Some(p) = profile {
+            if (ye < 0.40 && p.energy > 0.72) || (ye > 0.76 && p.energy < 0.25) {
+                return None;
+            }
+            let e_closeness = (1.0 - (p.energy - ye).abs() / 0.45).clamp(0.0, 1.0);
+            mood_bonus += e_closeness as f64 * 0.8;
+            if let Some(ybpm) = ctx.yandex_bpm {
+                let tempo_diff = (p.tempo - ybpm).abs().min((p.tempo - ybpm * 0.5).abs()).min((p.tempo * 0.5 - ybpm).abs());
+                let t_closeness = (1.0 - tempo_diff / 35.0).clamp(0.0, 1.0);
+                mood_bonus += t_closeness as f64 * 0.4;
+            }
+        } else if ye < 0.38 {
+            return None;
+        }
+    }
+
     if let Some(centroid) = ctx.centroid {
         match profile {
             Some(p) => {
@@ -451,6 +619,9 @@ fn score_wave_candidate_in(
                     return None;
                 }
                 mood_bonus += (1.0 - (dist / 0.46)).clamp(0.0, 1.0) as f64 * 1.5;
+                if let Some(sim) = p.timbre_similarity(&centroid) {
+                    mood_bonus += sim.clamp(0.0, 1.0) as f64 * 0.8;
+                }
             }
             None => {
                 // Если текущая волна явно спокойная, а профиль локального/каталожного трека
@@ -460,6 +631,62 @@ fn score_wave_candidate_in(
                 }
             }
         }
+    }
+
+    let same_recent_artist = artist_ids.iter().any(|id| recent_artists.contains(id))
+        || norm_names.iter().any(|n| recent_names.contains(n));
+
+    let similar_to_store = |seed: &String| {
+        store
+            .similar
+            .get(seed)
+            .is_some_and(|(_, list)| artist_ids.iter().any(|id| list.contains(id)))
+    };
+    let embedded_sim_recent = meta
+        .similar_artists
+        .iter()
+        .filter(|id| recent_artists.contains(*id))
+        .count();
+    let embedded_sim_liked = meta
+        .similar_artists
+        .iter()
+        .filter(|id| liked_artists.iter().any(|la| la == *id))
+        .count();
+    let sim_recent_count = recent_artists.iter().filter(|seed| similar_to_store(seed)).count() + embedded_sim_recent;
+    let sim_liked_count = liked_artists.iter().filter(|seed| similar_to_store(seed)).count() + embedded_sim_liked;
+
+    // Жанровая согласованность текущей Волны + отсев чуждого жанра.
+    let mut genre_bonus = 0.0f64;
+    if !ctx.recent_genres.is_empty() && !meta.genres.is_empty() {
+        let total_w: f32 = ctx.recent_genres.values().sum::<f32>().max(1e-3);
+        let mut exact_w = 0.0f32;
+        let mut fam_w = 0.0f32;
+        for g in meta.genres {
+            let code = g.trim().to_ascii_lowercase();
+            if let Some(&w) = ctx.recent_genres.get(&code) {
+                exact_w += w;
+            }
+            let fam = genre_family(&code);
+            if fam != "other" {
+                for (rg, &rw) in &ctx.recent_genres {
+                    if genre_family(rg) == fam {
+                        fam_w += rw;
+                    }
+                }
+            }
+        }
+        let exact_ratio = (exact_w / total_w).clamp(0.0, 1.0);
+        let fam_ratio = (fam_w / total_w).clamp(0.0, 1.0);
+        if exact_w == 0.0
+            && fam_w == 0.0
+            && ctx.recent_genre_tracks >= 3
+            && !same_recent_artist
+            && sim_recent_count == 0
+            && !liked_track
+        {
+            return None;
+        }
+        genre_bonus += (exact_ratio as f64) * 1.8 + (fam_ratio as f64) * 0.9;
     }
 
     let mut score = 0.0f64;
@@ -475,9 +702,7 @@ fn score_wave_candidate_in(
     }
     score += tr_taste.clamp(-3.0, 3.0);
 
-    if artist_ids.iter().any(|id| recent_artists.contains(id))
-        || norm_names.iter().any(|n| recent_names.contains(n))
-    {
+    if same_recent_artist {
         score += 2.0;
     }
 
@@ -488,16 +713,22 @@ fn score_wave_candidate_in(
         score += artist_taste.clamp(-2.0, 3.0);
     }
 
-    let similar_to = |seed: &String| {
-        store
-            .similar
-            .get(seed)
-            .is_some_and(|(_, list)| artist_ids.iter().any(|id| list.contains(id)))
-    };
-    let similar = liked_artists.iter().filter(|seed| similar_to(seed)).count() as f64 * 2.0
-        + recent_artists.iter().filter(|seed| similar_to(seed)).count() as f64;
-    score += similar.min(2.0);
-    score += mood_bonus;
+    let similar = (sim_liked_count as f64 * 2.0) + (sim_recent_count as f64);
+    score += similar.min(2.5);
+    score += mood_bonus + genre_bonus;
+
+    // Отталкивание на лету по скипам/дизлайкам в текущей сессии (как TinyML Яндекса).
+    if artist_ids.iter().any(|id| ctx.repelled_artists.contains(id)) {
+        score -= 2.5;
+    }
+    if !meta.genres.is_empty()
+        && meta
+            .genres
+            .iter()
+            .all(|g| ctx.repelled_genres.contains(&g.trim().to_ascii_lowercase()))
+    {
+        score -= 1.5;
+    }
 
     Some(score)
 }
@@ -585,6 +816,8 @@ mod tests {
             tempo: 138.0,
             pulse: 0.80,
             mood: Mood::Active,
+            vocal: Some(0.6),
+            timbre: None,
         };
         let sad_song = AudioProfile {
             energy: 0.24,
@@ -593,6 +826,8 @@ mod tests {
             tempo: 78.0,
             pulse: 0.15,
             mood: Mood::Sad,
+            vocal: Some(0.5),
+            timbre: None,
         };
 
         let sad_ctx = WaveContext {
@@ -604,12 +839,13 @@ mod tests {
         let recent_names = HashSet::new();
         let liked_artists = Vec::new();
         let names = vec!["Любимый Артист".to_string()];
+        let empty_meta = CandidateMeta::default();
 
         // Жёсткий бас не проходит в грустную волну даже с лайком и любимым артистом.
         assert_eq!(
             score_wave_candidate_in(
                 &store, 100, "9000000010", &["90000010".into()], &names, true, false, false,
-                Some(heavy), &sad_ctx, &recent_ids, &recent_names, &liked_artists,
+                Some(heavy), &empty_meta, &sad_ctx, &recent_ids, &recent_names, &liked_artists,
             ),
             None
         );
@@ -618,7 +854,7 @@ mod tests {
         assert_eq!(
             score_wave_candidate_in(
                 &store, 100, "ugc-unprofiled", &[], &names, true, false, true,
-                None, &sad_ctx, &recent_ids, &recent_names, &liked_artists,
+                None, &empty_meta, &sad_ctx, &recent_ids, &recent_names, &liked_artists,
             ),
             None
         );
@@ -626,7 +862,7 @@ mod tests {
         // Тихий грустный трек из Tune Catalog с синтетическим артистом проходит по имени и настроению.
         let s = score_wave_candidate_in(
             &store, 100, "9000000011", &["90000011".into()], &names, true, true, false,
-            Some(sad_song), &sad_ctx, &recent_ids, &recent_names, &liked_artists,
+            Some(sad_song), &empty_meta, &sad_ctx, &recent_ids, &recent_names, &liked_artists,
         );
         assert!(s.is_some_and(|v| v >= WAVE_PASS), "expected pass, got {s:?}");
 
@@ -634,7 +870,7 @@ mod tests {
         assert_eq!(
             score_wave_candidate_in(
                 &store, 100, "bad_ugc", &[], &names, false, false, true,
-                Some(sad_song), &WaveContext::default(), &recent_ids, &recent_names, &liked_artists,
+                Some(sad_song), &empty_meta, &WaveContext::default(), &recent_ids, &recent_names, &liked_artists,
             ),
             None
         );
@@ -647,9 +883,214 @@ mod tests {
         assert_eq!(
             score_wave_candidate_in(
                 &store, 100, "9000000011", &["90000011".into()], &names, true, false, false,
-                Some(sad_song), &discover_ctx, &recent_ids, &recent_names, &liked_artists,
+                Some(sad_song), &empty_meta, &discover_ctx, &recent_ids, &recent_names, &liked_artists,
             ),
             None
         );
+    }
+
+    #[test]
+    fn wave_candidate_matches_yandex_genres_language_epoch_and_repulsion() {
+        let store = Store::default();
+        let rock_song = AudioProfile {
+            energy: 0.68,
+            bass: 0.55,
+            brightness: 0.48,
+            tempo: 126.0,
+            pulse: 0.62,
+            mood: Mood::Active,
+            vocal: Some(0.60),
+            timbre: None,
+        };
+        let inst_song = AudioProfile {
+            vocal: Some(0.10),
+            ..rock_song
+        };
+
+        let mut wave_track = crate::api::Track::default();
+        wave_track.id = "100".into();
+        wave_track.genres = vec!["rusrock".into()];
+        wave_track.wave_params = Some(crate::api::WaveTrackParams {
+            bpm: 128.0,
+            energy: 0.70,
+            hue: None,
+        });
+
+        let recent_wave = vec![wave_track.clone(), wave_track.clone(), wave_track];
+        let ctx_ru_rock = WaveContext::from_wave(
+            &[
+                "genre:rusrock".into(),
+                "settingLanguage:russian".into(),
+                "epoch:twenty-tens".into(),
+            ],
+            &recent_wave,
+        );
+
+        let genres_rock = vec!["rusrock".to_string()];
+        let genres_rap = vec!["rusrap".to_string()];
+        let sims = vec!["3315646".to_string()];
+        let recent_ids: HashSet<String> = ["3315646".to_string()].into();
+        let recent_names = HashSet::new();
+
+        // Подходящий русский рок 2013 года с похожим артистом проходит с высоким баллом.
+        let ok = score_wave_candidate_in(
+            &store,
+            100,
+            "9000000002",
+            &["453589".into()],
+            &["Валентин Стрыкало".into()],
+            false,
+            false,
+            false,
+            Some(rock_song),
+            &CandidateMeta {
+                genres: &genres_rock,
+                language: Some("russian"),
+                year: Some(2013),
+                similar_artists: &sims,
+            },
+            &ctx_ru_rock,
+            &recent_ids,
+            &recent_names,
+            &[],
+        );
+        assert!(ok.is_some_and(|v| v >= WAVE_PASS), "expected pass, got {ok:?}");
+
+        // Чужой жанр (рэп) в рок-волне отсекается.
+        assert_eq!(
+            score_wave_candidate_in(
+                &store,
+                100,
+                "9000000003",
+                &["4443004".into()],
+                &["PHARAOH".into()],
+                false,
+                false,
+                false,
+                Some(rock_song),
+                &CandidateMeta {
+                    genres: &genres_rap,
+                    language: Some("russian"),
+                    year: Some(2016),
+                    similar_artists: &[],
+                },
+                &ctx_ru_rock,
+                &recent_ids,
+                &recent_names,
+                &[],
+            ),
+            None
+        );
+
+        // В «Без слов» (without-words) вокальный трек отсекается, инструментальный — допускается.
+        let ctx_inst = WaveContext::from_wave(&["settingLanguage:without-words".into()], &[]);
+        assert_eq!(
+            score_wave_candidate_in(
+                &store,
+                100,
+                "9000000002",
+                &["453589".into()],
+                &["Валентин Стрыкало".into()],
+                true,
+                false,
+                false,
+                Some(rock_song),
+                &CandidateMeta {
+                    genres: &genres_rock,
+                    language: Some("russian"),
+                    year: Some(2013),
+                    similar_artists: &[],
+                },
+                &ctx_inst,
+                &recent_ids,
+                &recent_names,
+                &[],
+            ),
+            None
+        );
+        let inst_ok = score_wave_candidate_in(
+            &store,
+            100,
+            "9000000099",
+            &[],
+            &["Synth".into()],
+            true,
+            false,
+            false,
+            Some(inst_song),
+            &CandidateMeta {
+                genres: &[],
+                language: Some("instrumental"),
+                year: Some(2020),
+                similar_artists: &[],
+            },
+            &ctx_inst,
+            &recent_ids,
+            &recent_names,
+            &[],
+        );
+        assert!(inst_ok.is_some());
+
+        // Несовместимый жанр в обычной волне (3+ треков с жанром в недавней истории) отсекается.
+        let unseeded_ctx = WaveContext::from_wave(&["user:onyourwave".into()], &ctx_ru_rock_recent());
+        assert_eq!(
+            score_wave_candidate_in(
+                &store,
+                100,
+                "9000000004",
+                &["999".into()],
+                &["Rap".into()],
+                false,
+                false,
+                false,
+                Some(rock_song),
+                &CandidateMeta {
+                    genres: &genres_rap,
+                    language: Some("russian"),
+                    year: Some(2020),
+                    similar_artists: &[],
+                },
+                &unseeded_ctx,
+                &HashSet::new(),
+                &HashSet::new(),
+                &[],
+            ),
+            None
+        );
+
+        // Отталкивание в текущей сессии снижает оценку.
+        let mut repelled_ctx = unseeded_ctx;
+        repelled_ctx.repelled_artists.insert("453589".into());
+        let before = ok.unwrap();
+        let after = score_wave_candidate_in(
+            &store,
+            100,
+            "9000000002",
+            &["453589".into()],
+            &["Валентин Стрыкало".into()],
+            false,
+            false,
+            false,
+            Some(rock_song),
+            &CandidateMeta {
+                genres: &genres_rock,
+                language: Some("russian"),
+                year: Some(2013),
+                similar_artists: &sims,
+            },
+            &repelled_ctx,
+            &recent_ids,
+            &recent_names,
+            &[],
+        )
+        .unwrap();
+        assert!(after < before - 2.0);
+    }
+
+    fn ctx_ru_rock_recent() -> Vec<crate::api::Track> {
+        let mut t = crate::api::Track::default();
+        t.id = "100".into();
+        t.genres = vec!["rusrock".into()];
+        vec![t.clone(), t.clone(), t]
     }
 }

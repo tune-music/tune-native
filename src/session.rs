@@ -78,6 +78,7 @@ pub fn track_from(v: &Value) -> Option<Track> {
         ugc: v["ugc"].as_bool().unwrap_or(false),
         smart_preview: v["smartPreview"].as_bool().unwrap_or(false),
         loudness: v["loudness"][0].as_f64().zip(v["loudness"][1].as_f64()).map(|(integrated, peak)| (integrated as f32, peak as f32)),
+        ..Track::default()
     })
 }
 
@@ -186,6 +187,7 @@ mod tests {
             smart_preview: false,
             loudness: Some((-9.25, 1.5)),
             mix_fade: None,
+            ..Track::default()
         }
     }
 

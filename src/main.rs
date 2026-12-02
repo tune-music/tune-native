@@ -1318,6 +1318,10 @@ struct App {
     downloads: Vec<offline::Saved>,
     download_ids: HashSet<String>,
     download_tracks: Vec<Track>,
+    /// Треки, чья офлайн-версия помечена на автоматическую перезакачку после подмены.
+    download_replace: HashSet<String>,
+    /// Версия списка FckCensor / Каталога Tune, для которой уже сверены скачанные треки.
+    downloads_uncensor_version: u64,
     /// Что ждёт скачивания, что качается сейчас и итог текущей пачки: скачано и не вышло.
     download_queue: VecDeque<Track>,
     download_now: Option<String>,
@@ -1482,6 +1486,9 @@ struct App {
     restored_at: Option<Instant>,
     /// Сколько ещё треков волны до следующего удалённого: не чаще одного на 10–15.
     restored_gap: usize,
+    /// Отталкивание артистов/жанров при быстрых скипах и дизлайках в текущей сессии Волны.
+    wave_repelled_artists: RefCell<HashSet<String>>,
+    wave_repelled_genres: RefCell<HashSet<String>>,
     uncensor: bool,
     catalog: bool,
     /// Запуск, трей и заголовок окна.
@@ -1973,6 +1980,8 @@ enum Message {
     /// Ответ сверки: число лайков здесь на момент запроса и новые номера с ревизией, если что-то менялось.
     LikesSynced(u64, Result<Option<(Vec<String>, u64)>, String>),
     CatalogSynced(Result<bool, String>),
+    CatalogTracksMigrated(Vec<Track>),
+    Noop,
     PlaylistLoaded(String, Result<Vec<Track>, String>),
     SimilarLoaded(String, Result<Vec<HomeItem>, String>),
     LinkTrack(Result<Vec<Track>, String>),
@@ -2256,6 +2265,8 @@ impl App {
             history_loading: false,
             download_ids: downloads.iter().map(|saved| saved.track.id.clone()).collect(),
             download_tracks: downloads.iter().map(|saved| saved.track.clone()).collect(),
+            download_replace: HashSet::new(),
+            downloads_uncensor_version: 0,
             downloads,
             download_queue: VecDeque::new(),
             download_now: None,
@@ -2344,6 +2355,8 @@ impl App {
             restored_wave: Vec::new(),
             restored_at: None,
             restored_gap: restored_gap(),
+            wave_repelled_artists: RefCell::new(HashSet::new()),
+            wave_repelled_genres: RefCell::new(HashSet::new()),
             uncensor: { uncensor::set_enabled(saved.uncensor); saved.uncensor },
             catalog: { uncensor::set_catalog_enabled(saved.catalog); saved.catalog },
             window_prefs: saved.window,
@@ -3494,6 +3507,27 @@ impl App {
                 played,
                 track.duration.as_secs_f32(),
             );
+            if self.wave.is_some()
+                && (kind == "dislike" || (kind == "skip" && played.is_some_and(|s| s < 30.0)))
+            {
+                let mut ra = self.wave_repelled_artists.borrow_mut();
+                for (_, aid) in &track.artist_list {
+                    if !aid.is_empty() {
+                        ra.insert(aid.clone());
+                    }
+                }
+                let mut rg = self.wave_repelled_genres.borrow_mut();
+                for g in &track.genres {
+                    let code = g.trim().to_ascii_lowercase();
+                    if !code.is_empty() {
+                        rg.insert(code);
+                    }
+                }
+            }
+        }
+        if kind == "radioStarted" {
+            self.wave_repelled_artists.borrow_mut().clear();
+            self.wave_repelled_genres.borrow_mut().clear();
         }
         let (Some(session), Some(token)) = (self.wave.clone(), self.token()) else { return };
         if track.is_some_and(|t| uncensor::is_synthetic_track_id(&t.id)) {
@@ -3669,6 +3703,224 @@ impl App {
         self.download_ids = self.downloads.iter().map(|saved| saved.track.id.clone()).collect();
         self.download_tracks = self.downloads.iter().map(|saved| saved.track.clone()).collect();
         offline::save(&self.downloads);
+    }
+
+    fn is_downloaded_audio_stale(saved: &offline::Saved) -> bool {
+        let Some(target_url) = uncensor::canonical_audio_url(&saved.track.id) else {
+            return false;
+        };
+        if saved.source_url.as_ref() != Some(&target_url) {
+            return true;
+        }
+        if let Some(target_rev) = uncensor::canonical_audio_rev(&saved.track.id) {
+            if saved.audio_rev.as_deref() != Some(target_rev.as_str()) {
+                return true;
+            }
+        }
+        let saved_dur = saved
+            .audio_duration_ms
+            .unwrap_or(saved.track.duration.as_millis() as u64);
+        if saved_dur > 0 {
+            if let Some(target_dur) = uncensor::canonical_audio_duration_ms(&saved.track.id) {
+                if target_dur > 0 && saved_dur.abs_diff(target_dur) > 2_000 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn sync_catalog_and_downloads(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        if let Some(res) = uncensor::reconcile_catalog_lifecycle() {
+            if res.changed {
+                tasks.push(self.refresh_catalog_library(true));
+            }
+            if !res.redirected_yandex_likes.is_empty() || !res.redirected_yandex_dislikes.is_empty() {
+                let mut likes_changed = false;
+                for id in &res.redirected_yandex_likes {
+                    if self.liked_set.insert(id.clone()) {
+                        self.liked_ids.insert(0, id.clone());
+                        likes_changed = true;
+                    }
+                }
+                if likes_changed {
+                    self.likes_edits += 1;
+                    if !self.liked.is_empty() || self.section == Section::Likes {
+                        self.liked.clear();
+                        self.likes_from = 0;
+                        tasks.push(self.likes_more());
+                    }
+                }
+                for id in &res.redirected_yandex_dislikes {
+                    self.disliked.insert(id.clone());
+                }
+                if let Some(profile) = &self.profile {
+                    offline::save_account(profile, &self.liked_ids, &self.disliked.iter().cloned().collect::<Vec<_>>());
+                }
+            }
+            if !self.offline {
+                if let (Some(uid), Some(token)) = (self.uid.clone(), self.token()) {
+                    if !res.redirected_yandex_likes.is_empty()
+                        || !res.redirected_yandex_dislikes.is_empty()
+                        || !res.redirected_yandex_playlist_tracks.is_empty()
+                    {
+                        let likes = res.redirected_yandex_likes.clone();
+                        let dislikes = res.redirected_yandex_dislikes.clone();
+                        let pl_tracks = res.redirected_yandex_playlist_tracks.clone();
+                        tasks.push(Task::perform(
+                            background(move || {
+                                for id in likes {
+                                    let _ = api::set_liked(&uid, &id, true, &token);
+                                }
+                                for id in dislikes {
+                                    let _ = api::set_disliked(&uid, &id, true, &token);
+                                }
+                                let unique_ids: Vec<String> = {
+                                    let mut seen = HashSet::new();
+                                    pl_tracks
+                                        .iter()
+                                        .filter_map(|(_, id)| seen.insert(id.clone()).then(|| id.clone()))
+                                        .collect()
+                                };
+                                if !unique_ids.is_empty() {
+                                    if let Ok(tracks) = api::tracks_by_ids(&unique_ids, &token) {
+                                        let by_id: HashMap<String, Track> = tracks
+                                            .into_iter()
+                                            .map(|t| (t.id.clone(), t))
+                                            .collect();
+                                        for (pl_key, tid) in pl_tracks {
+                                            let Some((owner, kind)) = pl_key.split_once(':') else { continue };
+                                            if owner != uid {
+                                                continue;
+                                            }
+                                            if let Some(track) = by_id.get(&tid) {
+                                                let _ = api::add_to_playlist(&uid, kind, track, &token);
+                                            }
+                                        }
+                                    }
+                                }
+                            }),
+                            |()| Message::Noop,
+                        ));
+                    }
+                }
+            }
+
+            let own_ids: HashSet<String> = uncensor::own_audio_ids().into_iter().collect();
+            let mut removed_any = false;
+            let mut redirected_download_ids: Vec<String> = Vec::new();
+            let mut keep_downloads = Vec::with_capacity(self.downloads.len());
+            for saved in self.downloads.drain(..) {
+                let id = &saved.track.id;
+                let dead = uncensor::is_synthetic_track_id(id)
+                    && !res.active_track_ids.contains(id)
+                    && !own_ids.contains(id);
+                if dead {
+                    offline::remove(&saved);
+                    self.download_replace.remove(id);
+                    if let Some(target_id) = res.track_redirects.get(id) {
+                        if !redirected_download_ids.contains(target_id) {
+                            redirected_download_ids.push(target_id.clone());
+                        }
+                    }
+                    removed_any = true;
+                } else {
+                    keep_downloads.push(saved);
+                }
+            }
+            self.downloads = keep_downloads;
+            self.download_queue.retain(|t| {
+                !uncensor::is_synthetic_track_id(&t.id)
+                    || res.active_track_ids.contains(&t.id)
+                    || own_ids.contains(&t.id)
+            });
+            if removed_any {
+                self.downloads_changed();
+            }
+            redirected_download_ids.retain(|id| {
+                !self.download_ids.contains(id)
+                    && self.download_now.as_deref() != Some(id.as_str())
+                    && !self.download_queue.iter().any(|q| &q.id == id)
+            });
+            if !redirected_download_ids.is_empty() && !self.offline {
+                if let Some(token) = self.token() {
+                    tasks.push(Task::perform(
+                        background(move || api::tracks_by_ids(&redirected_download_ids, &token).unwrap_or_default()),
+                        Message::CatalogTracksMigrated,
+                    ));
+                }
+            }
+        }
+        tasks.push(self.sync_download_replacements());
+        Task::batch(tasks)
+    }
+
+    /// Проверяет скачанную коллекцию при обновлении FckCensor / Каталога Tune / своих подмен:
+    /// обновляет метаданные треков и ставит в очередь перезакачку, если изменился источник аудио.
+    fn sync_download_replacements(&mut self) -> Task<Message> {
+        let mut meta_changed = false;
+        for saved in &mut self.downloads {
+            let preserved_dur = saved
+                .audio_duration_ms
+                .or_else(|| Some(saved.track.duration.as_millis() as u64).filter(|&d| d > 0));
+            let refreshed = uncensor::refresh_track_metadata(&saved.track);
+            if refreshed.title != saved.track.title
+                || refreshed.artists != saved.track.artists
+                || refreshed.artist_list != saved.track.artist_list
+                || refreshed.cover != saved.track.cover
+                || refreshed.explicit != saved.track.explicit
+                || refreshed.genres != saved.track.genres
+                || refreshed.year != saved.track.year
+                || refreshed.language != saved.track.language
+                || refreshed.similar_artists != saved.track.similar_artists
+                || refreshed.unavailable != saved.track.unavailable
+            {
+                saved.track = refreshed;
+                if saved.audio_duration_ms.is_none() {
+                    saved.audio_duration_ms = preserved_dur;
+                }
+                meta_changed = true;
+            }
+        }
+        if meta_changed {
+            self.downloads_changed();
+        }
+        if self.offline || self.token().is_none() {
+            return Task::none();
+        }
+        self.downloads_uncensor_version = uncensor::version();
+        let mut to_queue: Vec<Track> = Vec::new();
+        for saved in &self.downloads {
+            let target_url = uncensor::canonical_audio_url(&saved.track.id);
+            if target_url.is_none() && uncensor::is_synthetic_track_id(&saved.track.id) {
+                continue;
+            }
+            let stale = if target_url.is_some() {
+                Self::is_downloaded_audio_stale(saved)
+            } else {
+                saved.source_url.is_some()
+            };
+            if !stale {
+                continue;
+            }
+            let id = &saved.track.id;
+            if self.download_now.as_deref() == Some(id.as_str())
+                || self.download_queue.iter().any(|queued| &queued.id == id)
+            {
+                continue;
+            }
+            self.covers.retain(|key, _| !key.contains(id.as_str()));
+            self.requested.borrow_mut().retain(|key| !key.contains(id.as_str()));
+            self.download_replace.insert(id.clone());
+            to_queue.push(saved.track.clone());
+        }
+        if to_queue.is_empty() {
+            return Task::none();
+        }
+        self.download_batch += to_queue.len();
+        self.download_queue.extend(to_queue);
+        self.download_next()
     }
 
     /// Пункт меню страницы: загрузить её треки без цензуры в «Загруженное».
@@ -4099,7 +4351,9 @@ impl App {
         let quality = self.quality;
         // Отрывок трейлера — свой короткий файл: ни скачанный трек, ни подготовленный заранее не подходят.
         let preview = track.smart_preview;
-        let local = self.downloads.iter().find(|saved| saved.track.id == track.id && !preview).map(|saved| (saved.path(), saved.codec.clone(), saved.sound()));
+        let local = self.downloads.iter()
+            .find(|saved| saved.track.id == track.id && !preview && (self.offline || (!self.download_replace.contains(&saved.track.id) && !Self::is_downloaded_audio_stale(saved))))
+            .map(|saved| (saved.path(), saved.codec.clone(), saved.sound()));
         let start = Task::perform(
             background(move || {
                 if let Some((path, codec, sound)) = local.filter(|(path, _, _)| path.exists()) {
@@ -4202,7 +4456,7 @@ impl App {
         }
         let recent_ids = self.recent_wave_artists();
         let recent_names = self.recent_wave_artist_names();
-        let liked = taste::liked_artists();
+        let liked = self.liked_wave_artists();
         let history_ids = self.known_history_ids();
         let candidates: Vec<(&Track, f64)> = self
             .own_wave
@@ -4216,6 +4470,12 @@ impl App {
             .filter_map(|track| {
                 let artists: Vec<String> = track.artist_list.iter().map(|(_, id)| id.clone()).filter(|id| !id.is_empty()).collect();
                 let artist_names: Vec<String> = track.artist_list.iter().map(|(name, _)| name.clone()).filter(|n| !n.is_empty()).collect();
+                let meta = taste::CandidateMeta {
+                    genres: &track.genres,
+                    language: track.language.as_deref(),
+                    year: track.year,
+                    similar_artists: &track.similar_artists,
+                };
                 let score = taste::score_wave_candidate(
                     &track.id,
                     &artists,
@@ -4224,6 +4484,7 @@ impl App {
                     history_ids.contains(&track.id),
                     true,
                     audio_profile::get(&track.id),
+                    &meta,
                     &ctx,
                     &recent_ids,
                     &recent_names,
@@ -4278,11 +4539,24 @@ impl App {
             .collect()
     }
 
+    fn liked_wave_artists(&self) -> Vec<String> {
+        let mut out = taste::liked_artists();
+        for card in &self.top_artists {
+            if !card.id.is_empty() && !out.contains(&card.id) {
+                out.push(card.id.clone());
+            }
+        }
+        out
+    }
+
     fn wave_context(&self) -> taste::WaveContext {
         let end = self.queue.len();
         let recent = &self.queue[end.saturating_sub(8)..];
         let asked = self.wave_asked(&self.wave_base);
-        taste::WaveContext::from_wave(&asked, recent)
+        let mut ctx = taste::WaveContext::from_wave(&asked, recent);
+        ctx.repelled_artists = self.wave_repelled_artists.borrow().clone();
+        ctx.repelled_genres = self.wave_repelled_genres.borrow().clone();
+        ctx
     }
 
     fn known_history_ids(&self) -> HashSet<String> {
@@ -4393,7 +4667,7 @@ impl App {
         }
         let recent_ids = self.recent_wave_artists();
         let recent_names = self.recent_wave_artist_names();
-        let liked = taste::liked_artists();
+        let liked = self.liked_wave_artists();
         let history_ids = self.known_history_ids();
         let candidates: Vec<(Track, f64)> = pool
             .into_iter()
@@ -4401,6 +4675,12 @@ impl App {
             .filter_map(|track| {
                 let artists: Vec<String> = track.artist_list.iter().map(|(_, id)| id.clone()).filter(|id| !id.is_empty()).collect();
                 let artist_names: Vec<String> = track.artist_list.iter().map(|(name, _)| name.clone()).filter(|n| !n.is_empty()).collect();
+                let meta = taste::CandidateMeta {
+                    genres: &track.genres,
+                    language: track.language.as_deref(),
+                    year: track.year,
+                    similar_artists: &track.similar_artists,
+                };
                 let score = taste::score_wave_candidate(
                     &track.id,
                     &artists,
@@ -4409,6 +4689,7 @@ impl App {
                     history_ids.contains(&track.id),
                     false,
                     audio_profile::get(&track.id),
+                    &meta,
                     &ctx,
                     &recent_ids,
                     &recent_names,
@@ -5200,17 +5481,20 @@ impl App {
         self.remote_sync_gen = uncensor::remote_sync_generation();
         let mut tasks = Vec::new();
 
-        // Обновляем локальные синтетические лайки в начале `liked_ids` / `liked_set`.
+        // Обновляем локальные синтетические лайки, сохраняя хронологические позиции уже известных ID.
         let local_likes = uncensor::local_liked_tracks();
+        let local_set: HashSet<String> = local_likes.iter().cloned().collect();
         let mut seen = HashSet::new();
         let mut merged_likes = Vec::with_capacity(local_likes.len() + self.liked_ids.len());
-        for id in local_likes {
-            if seen.insert(id.clone()) {
-                merged_likes.push(id);
+        let mut added_synthetic = false;
+        for id in &local_likes {
+            if !self.liked_set.contains(id) && seen.insert(id.clone()) {
+                merged_likes.push(id.clone());
+                added_synthetic = true;
             }
         }
         for id in &self.liked_ids {
-            if !uncensor::is_synthetic_track_id(id) && seen.insert(id.clone()) {
+            if (!uncensor::is_synthetic_track_id(id) || local_set.contains(id)) && seen.insert(id.clone()) {
                 merged_likes.push(id.clone());
             }
         }
@@ -5218,6 +5502,15 @@ impl App {
             self.liked_ids = merged_likes;
             self.liked_set = self.liked_ids.iter().cloned().collect();
             self.likes_edits += 1;
+            if added_synthetic && !self.offline {
+                if let (Some(uid), Some(token)) = (self.uid.clone(), self.token()) {
+                    let (edits, revision) = (self.likes_edits, self.likes_revision);
+                    tasks.push(Task::perform(
+                        background(move || api::liked_ids(&uid, &token).map(|ids| Some((ids, revision)))),
+                        move |r| Message::LikesSynced(edits, r),
+                    ));
+                }
+            }
             if !self.liked.is_empty() || self.section == Section::Likes {
                 self.liked.clear();
                 self.likes_from = 0;
@@ -5375,7 +5668,8 @@ impl App {
                     _ => Task::none(),
                 };
                 let restored = if self.offline { Task::none() } else { self.restored_load() };
-                let pins = Task::batch([pins, alert, restored]);
+                let dl_sync = if self.offline { Task::none() } else { self.sync_catalog_and_downloads() };
+                let pins = Task::batch([pins, alert, restored, dl_sync]);
                 let page = match self.preview.clone() {
                     Some(Preview::Wave | Preview::WaveSeek | Preview::WaveWords | Preview::WaveWheel | Preview::WaveWheelHalf) => self.wave_load(vec![api::MY_WAVE.to_string()], None, false),
                     Some(Preview::Devices) => {
@@ -5877,18 +6171,41 @@ impl App {
                 let likes = Task::perform(background(move || {
                     let changed = api::likes_since(&uid, revision, &token)?;
                     if changed.is_none() && full {
-                        return api::full_liked_ids(&token).map(|ids| Some((ids, revision)));
+                        return api::liked_ids(&uid, &token).map(|ids| Some((ids, revision)));
                     }
                     Ok(changed)
                 }), move |r| Message::LikesSynced(edits, r));
-                return Task::batch([pages, likes, catalog]);
+                let dl_sync = if uncensor::version() != self.downloads_uncensor_version {
+                    self.sync_catalog_and_downloads()
+                } else {
+                    Task::none()
+                };
+                return Task::batch([pages, likes, catalog, dl_sync]);
             }
             Message::CatalogSynced(Ok(changed)) => {
                 if changed || uncensor::remote_sync_generation() != self.remote_sync_gen {
-                    return self.refresh_catalog_library(true);
+                    return Task::batch([self.refresh_catalog_library(true), self.sync_catalog_and_downloads()]);
                 }
             }
             Message::CatalogSynced(Err(e)) => eprintln!("сверка каталога Tune не удалась: {e}"),
+            Message::CatalogTracksMigrated(tracks) => {
+                let mut added = 0usize;
+                for track in tracks {
+                    if !track.unavailable
+                        && !self.download_ids.contains(&track.id)
+                        && self.download_now.as_deref() != Some(track.id.as_str())
+                        && !self.download_queue.iter().any(|q| q.id == track.id)
+                    {
+                        self.download_queue.push_back(track);
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    self.download_batch += added;
+                    return self.download_next();
+                }
+            }
+            Message::Noop => {}
             Message::LikesSynced(edits, Ok(Some((ids, revision)))) => {
                 // Пока сверяли, лайкнули здесь или грузится страница списка: подождём следующей сверки.
                 if edits != self.likes_edits || self.likes_loading {
@@ -5935,7 +6252,8 @@ impl App {
                     None if self.profile.is_none() => self.update(Message::AccountRetry),
                     None => Task::none(),
                 };
-                return Task::batch([back, reload]);
+                let dl_sync = self.sync_catalog_and_downloads();
+                return Task::batch([back, reload, dl_sync]);
             }
             Message::AccountRetry => {
                 if let Some(token) = self.token().filter(|_| self.profile.is_none() || self.offline) {
@@ -6886,6 +7204,7 @@ impl App {
                 uncensor::set_enabled(self.uncensor);
                 self.search_cache.clear();
                 self.save_settings();
+                return self.sync_download_replacements();
             }
             Message::CatalogToggle => {
                 self.catalog = !self.catalog;
@@ -6893,7 +7212,7 @@ impl App {
                 self.search_cache.clear();
                 self.save_settings();
                 let pins = self.token().map_or(Task::none(), |token| Task::perform(background(move || api::pins(&token)), Message::PinsLoaded));
-                return Task::batch([self.liked_pages_load(), self.playlists_load(), pins]);
+                return Task::batch([self.liked_pages_load(), self.playlists_load(), pins, self.sync_catalog_and_downloads()]);
             }
             Message::KeepTrackToggle => {
                 self.keep_track = !self.keep_track;
@@ -7071,6 +7390,8 @@ impl App {
                         self.starting = false;
                         self.wave = None;
                         self.wave_pending = Some(wave.session);
+                        self.wave_repelled_artists.borrow_mut().clear();
+                        self.wave_repelled_genres.borrow_mut().clear();
                         self.queue_title = None;
                         self.wave_title = title;
                         self.wave_base = seeds;
@@ -7907,10 +8228,17 @@ impl App {
             }
             Message::Downloaded(id, result) => {
                 self.download_now = None;
+                self.download_replace.remove(&id);
                 match result {
                     Ok(saved) => {
-                        self.downloads.retain(|old| old.track.id != saved.track.id);
-                        self.downloads.insert(0, saved);
+                        if let Some(pos) = self.downloads.iter().position(|old| old.track.id == saved.track.id) {
+                            if self.downloads[pos].path() != saved.path() {
+                                offline::remove(&self.downloads[pos]);
+                            }
+                            self.downloads[pos] = saved;
+                        } else {
+                            self.downloads.insert(0, saved);
+                        }
                         self.downloads_changed();
                         self.download_done += 1;
                     }
@@ -8743,6 +9071,11 @@ impl App {
                 }
             }
             Message::Tick => {
+                let dl_sync = if uncensor::version() != self.downloads_uncensor_version {
+                    self.sync_catalog_and_downloads()
+                } else {
+                    Task::none()
+                };
                 if self.active && self.progress_at.is_none_or(|at| at.elapsed() >= PROGRESS_SAVE) && self.player.as_ref().is_some_and(|p| !p.is_paused()) {
                     self.progress_save(false);
                 }
@@ -8764,9 +9097,9 @@ impl App {
                         }
                         self.change_reason = Some("finish");
                         self.cross_out = self.current_track().and_then(|track| self.fade_of(track)).map(|fade| self.cross_window(fade));
-                        return self.play(next);
+                        return Task::batch([self.play(next), dl_sync]);
                     }
-                    let Some(p) = &self.player else { return Task::none() };
+                    let Some(p) = &self.player else { return dl_sync };
                     if p.is_empty() {
                         self.active = false;
                         if let Some(track) = self.current_track().cloned() {
@@ -8774,14 +9107,15 @@ impl App {
                         }
                         self.change_reason = Some("finish");
                         if let (Repeat::One, false, Some(index)) = (self.repeat, self.wave_queue, self.current) {
-                            return self.play(index);
+                            return Task::batch([self.play(index), dl_sync]);
                         }
                         if let Some(next) = self.next_index() {
-                            return self.play(next);
+                            return Task::batch([self.play(next), dl_sync]);
                         }
                         self.listen_finish();
                     }
                 }
+                return dl_sync;
             }
             Message::Seek(value) => self.seeking = Some(value),
             // Трек после перезапуска ещё не запущен: перемотка только запоминает место.
@@ -10274,7 +10608,8 @@ impl App {
         };
         // Трек на открытой странице списка тоже обновится вместе с ней.
         let page = if form.kind == uncensor::Kind::Track && self.section == Section::Playlists { self.handle(Message::ListReload) } else { Task::none() };
-        Task::batch([notice, refresh, page])
+        let dl_sync = if form.kind == uncensor::Kind::Track { self.sync_download_replacements() } else { Task::none() };
+        Task::batch([notice, refresh, page, dl_sync])
     }
 
     /// Своя полоса заголовка: значок, «Tune» или трек и кнопки окна. Перетаскивание,

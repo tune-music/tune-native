@@ -72,6 +72,10 @@ impl Kind {
 struct List {
     /// id трека → ссылка на аудиофайл.
     files: HashMap<String, String>,
+    /// id трека → ревизия аудиофайла (`rev` из `tracksStorages`).
+    revs: HashMap<String, String>,
+    /// id трека → длительность аудиофайла в миллисекундах (`durationMs` из `tracksStorages`).
+    durations: HashMap<String, u64>,
     tracks: HashMap<String, Map<String, Value>>,
     albums: HashMap<String, Map<String, Value>>,
     artists: HashMap<String, Map<String, Value>>,
@@ -80,6 +84,8 @@ struct List {
     inserts: HashMap<String, (Vec<String>, Vec<String>)>,
     /// Трек → `(album_id, album_title)` из `albums[*].volumes`.
     track_albums: HashMap<String, (String, String)>,
+    /// Удалённые синтетические треки → ID канонического трека (из `trackRedirects`).
+    track_redirects: HashMap<String, String>,
     /// Зеркало FckCensor, с которого пришёл список: с него же качаются файлы.
     mirror: usize,
 }
@@ -91,6 +97,7 @@ static LIST_FCK: RwLock<Option<Arc<List>>> = RwLock::new(None);
 static LIST_CATALOG: RwLock<Option<Arc<List>>> = RwLock::new(None);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static CATALOG_ENABLED: AtomicBool = AtomicBool::new(true);
+static CATALOG_NET_LOADED: AtomicBool = AtomicBool::new(false);
 static VERSION: AtomicU64 = AtomicU64::new(0);
 /// Свои подмены: { track | album | artist: { id: поля } }.
 static OWN: RwLock<Option<Value>> = RwLock::new(None);
@@ -149,6 +156,11 @@ pub fn is_synthetic_album_id(id: &str) -> bool {
 pub fn is_synthetic_artist_id(id: &str) -> bool {
     id.parse::<u64>()
         .is_ok_and(|n| n > SYNTHETIC_ARTIST_BASE && n < SYNTHETIC_ALBUM_BASE)
+}
+
+pub fn is_synthetic_playlist_id(id: &str) -> bool {
+    id.parse::<u64>()
+        .is_ok_and(|n| n > SYNTHETIC_PLAYLIST_BASE && n < SYNTHETIC_ARTIST_BASE)
 }
 
 fn rebuild_lists() {
@@ -217,7 +229,9 @@ pub fn set_own(kind: Kind, id: &str, fields: Map<String, Value>) -> Result<(), S
     }
     std::fs::create_dir_all(crate::api::data_dir()).map_err(|e| e.to_string())?;
     std::fs::write(own_path(), serde_json::to_string_pretty(own).unwrap_or_default())
-        .map_err(|e| format!("Не удалось сохранить подмену: {e}"))
+        .map_err(|e| format!("Не удалось сохранить подмену: {e}"))?;
+    VERSION.fetch_add(1, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Автоподмена из списка для этого id не выключена вручную.
@@ -274,6 +288,45 @@ fn auto_file(id: &str) -> Option<String> {
     Some(match full.strip_prefix(MIRRORS[0]) {
         Some(rest) if list.mirror != 0 => format!("{}{rest}", MIRRORS[list.mirror]),
         _ => full,
+    })
+}
+
+/// Канонический идентификатор источника аудио (без ротации зеркал) для отслеживания обновлений скачанного.
+pub fn canonical_audio_url(id: &str) -> Option<String> {
+    let mine = own(Kind::Track, id);
+    if let Some(path) = mine.get("audio").and_then(|audio| audio["file"].as_str()) {
+        return Some(format!("{LOCAL}{path}"));
+    }
+    let list = auto(Kind::Track, id)?;
+    let url = list.files.get(id)?;
+    Some(if url.starts_with("http://") || url.starts_with("https://") {
+        url.clone()
+    } else {
+        format!("https://{url}")
+    })
+}
+
+pub fn canonical_audio_rev(id: &str) -> Option<String> {
+    let mine = own(Kind::Track, id);
+    if mine.get("audio").and_then(|audio| audio["file"].as_str()).is_some() {
+        return None;
+    }
+    let list = auto(Kind::Track, id)?;
+    list.revs.get(id).cloned()
+}
+
+pub fn canonical_audio_duration_ms(id: &str) -> Option<u64> {
+    let mine = own(Kind::Track, id);
+    if mine.get("audio").and_then(|audio| audio["file"].as_str()).is_some() {
+        return None;
+    }
+    let list = auto(Kind::Track, id)?;
+    list.durations.get(id).copied().or_else(|| {
+        list.tracks
+            .get(id)
+            .and_then(|m| m.get("durationMs"))
+            .and_then(Value::as_u64)
+            .filter(|&d| d > 0)
     })
 }
 
@@ -469,10 +522,17 @@ fn build_catalog_track_value(id: &str, list: &List) -> Option<Value> {
             let album_num = album_id
                 .parse::<u64>()
                 .map_or_else(|_| json!(album_id), |n| json!(n));
-            obj.insert(
-                "albums".into(),
-                json!([{ "id": album_num, "title": album_title }]),
-            );
+            let mut alb_obj = json!([{ "id": album_num, "title": album_title }]);
+            if let Some(year) = list
+                .albums
+                .get(album_id)
+                .and_then(|a| a.get("year"))
+                .and_then(Value::as_u64)
+            {
+                alb_obj[0]["year"] = json!(year);
+                obj.entry("year").or_insert_with(|| json!(year));
+            }
+            obj.insert("albums".into(), alb_obj);
         }
     }
     Some(Value::Object(obj))
@@ -484,7 +544,7 @@ pub fn catalog_wave_track_ids() -> Vec<String> {
     };
     list.files
         .keys()
-        .filter(|id| auto_on(Kind::Track, id))
+        .filter(|id| is_synthetic_track_id(id) && auto_on(Kind::Track, id))
         .cloned()
         .collect()
 }
@@ -560,6 +620,594 @@ pub fn catalog_playlist(kind: &str) -> Option<(Map<String, Value>, Vec<String>)>
     let fields = list.playlists.get(kind)?;
     let track_ids = id_list(fields.get("tracks").unwrap_or(&Value::Null));
     Some((fields.clone(), track_ids))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedWaveSeeds {
+    pub seeds: Vec<String>,
+    pub simple_seeds: Vec<String>,
+    pub fallback_seeds: Vec<String>,
+    pub excluded_track_ids: HashSet<String>,
+    pub target_energy: Option<f32>,
+    pub target_bpm: Option<f32>,
+    pub synthetic: bool,
+}
+
+static WAVE_RNG_STATE: AtomicU64 = AtomicU64::new(0);
+
+fn wave_rng_next() -> u64 {
+    let mut prev = WAVE_RNG_STATE.load(Ordering::Relaxed);
+    if prev == 0 {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0x9E37_79B9_7F4A_7C15, |d| {
+                (d.as_nanos() as u64) ^ 0xA076_1D64_78BD_642F
+            });
+        let _ = WAVE_RNG_STATE.compare_exchange(0, seed.max(1), Ordering::Relaxed, Ordering::Relaxed);
+        prev = WAVE_RNG_STATE.load(Ordering::Relaxed);
+    }
+    loop {
+        let next = prev.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        if WAVE_RNG_STATE
+            .compare_exchange(prev, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let mut z = next;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            return z ^ (z >> 31);
+        }
+        prev = WAVE_RNG_STATE.load(Ordering::Relaxed);
+    }
+}
+
+fn wave_rand_usize(upper: usize) -> usize {
+    if upper <= 1 {
+        return 0;
+    }
+    (wave_rng_next() as usize) % upper
+}
+
+fn wave_rand_sym(amp: f32) -> f32 {
+    let u = ((wave_rng_next() >> 40) as f32) / ((1u32 << 24) as f32);
+    (u * 2.0 - 1.0) * amp
+}
+
+fn push_unique_seed(out: &mut Vec<String>, seed: String) {
+    if !seed.is_empty() && !out.contains(&seed) {
+        out.push(seed);
+    }
+}
+
+fn sample_distinct_strings(pool: &[String], count: usize) -> Vec<String> {
+    if count == 0 || pool.is_empty() {
+        return Vec::new();
+    }
+    if pool.len() <= count {
+        return pool.to_vec();
+    }
+    let mut remaining = pool.to_vec();
+    let mut picked = Vec::with_capacity(count);
+    if count >= 2 && remaining.len() >= 4 {
+        let half = remaining.len() / 2;
+        let idx1 = wave_rand_usize(half).min(half - 1);
+        picked.push(remaining.remove(idx1));
+        let start2 = half.saturating_sub(1);
+        let tail_len = (remaining.len() - start2).max(1);
+        let idx2 = (start2 + wave_rand_usize(tail_len)).min(remaining.len() - 1);
+        picked.push(remaining.remove(idx2));
+    }
+    while picked.len() < count && !remaining.is_empty() {
+        let idx = wave_rand_usize(remaining.len()).min(remaining.len() - 1);
+        picked.push(remaining.remove(idx));
+    }
+    picked
+}
+
+fn wire_language_seed(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "russian" | "ru" => Some("settingLanguage:russian"),
+        "foreign" | "not-russian" | "en" | "english" => Some("settingLanguage:not-russian"),
+        "instrumental" | "without-words" | "none" => Some("settingLanguage:without-words"),
+        _ => None,
+    }
+}
+
+fn wire_mood_seed(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "active" => Some("settingMoodEnergy:active"),
+        "fun" => Some("settingMoodEnergy:fun"),
+        "calm" => Some("settingMoodEnergy:calm"),
+        "sad" => Some("settingMoodEnergy:sad"),
+        _ => None,
+    }
+}
+
+fn extract_catalog_playlist_kind(rest: &str) -> Option<&str> {
+    if let Some(kind) = rest
+        .strip_prefix(CATALOG_OWNER)
+        .and_then(|s| s.strip_prefix('_').or_else(|| s.strip_prefix(':')))
+    {
+        return Some(kind);
+    }
+    if is_synthetic_playlist_id(rest) {
+        return Some(rest);
+    }
+    if let Some((_, kind)) = rest.rsplit_once('_') {
+        if is_synthetic_playlist_id(kind) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct WaveSeedAcc {
+    real_track_ids: Vec<String>,
+    real_artist_ids: Vec<String>,
+    similar_artist_ids: Vec<String>,
+    genres: Vec<String>,
+    mood_seed: Option<&'static str>,
+    mood_mixed: bool,
+    lang_seed: Option<&'static str>,
+    lang_mixed: bool,
+    target_energy: Option<f32>,
+    target_bpm: Option<f32>,
+}
+
+fn inspect_catalog_track_for_wave(tid: &str, record_profile: bool, acc: &mut WaveSeedAcc) {
+    if !is_synthetic_track_id(tid) && is_id(tid) {
+        push_unique_seed(&mut acc.real_track_ids, tid.to_string());
+    }
+    let Some(v) = catalog_track_json(tid) else {
+        return;
+    };
+    if let Some(artists) = v["artists"].as_array() {
+        for a in artists {
+            if let Some(aid) = id_of(a) {
+                if !aid.is_empty() && !is_synthetic_artist_id(&aid) {
+                    push_unique_seed(&mut acc.real_artist_ids, aid);
+                }
+            }
+        }
+    }
+    if let Some(albums) = v["albums"].as_array() {
+        for alb in albums {
+            if let Some(artists) = alb["artists"].as_array() {
+                for a in artists {
+                    if let Some(aid) = id_of(a) {
+                        if !aid.is_empty() && !is_synthetic_artist_id(&aid) {
+                            push_unique_seed(&mut acc.real_artist_ids, aid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(similar) = v["similarArtists"].as_array() {
+        for a in similar {
+            if let Some(aid) = id_of(a) {
+                if !aid.is_empty() && !is_synthetic_artist_id(&aid) {
+                    push_unique_seed(&mut acc.similar_artist_ids, aid);
+                }
+            }
+        }
+    }
+    if let Some(genres) = v["genres"].as_array() {
+        for g in genres.iter().filter_map(Value::as_str) {
+            let g = g.trim().to_ascii_lowercase();
+            if !g.is_empty() {
+                push_unique_seed(&mut acc.genres, g);
+            }
+        }
+    }
+    if let Some(g) = v["albums"][0]["genre"].as_str() {
+        let g = g.trim().to_ascii_lowercase();
+        if !g.is_empty() {
+            push_unique_seed(&mut acc.genres, g);
+        }
+    }
+    if let Some(prof) = v.get("audioProfile").and_then(crate::audio_profile::AudioProfile::from_json) {
+        if record_profile && acc.target_energy.is_none() {
+            acc.target_energy = Some(prof.energy);
+            if (30.0..=240.0).contains(&prof.tempo) {
+                acc.target_bpm = Some(prof.tempo);
+            }
+        }
+        let m_seed = wire_mood_seed(prof.mood.as_str());
+        if let Some(ms) = m_seed {
+            if let Some(prev) = acc.mood_seed {
+                if prev != ms {
+                    acc.mood_mixed = true;
+                }
+            } else {
+                acc.mood_seed = Some(ms);
+            }
+        }
+    } else if let Some(ms) = v["mood"].as_str().and_then(wire_mood_seed) {
+        if let Some(prev) = acc.mood_seed {
+            if prev != ms {
+                acc.mood_mixed = true;
+            }
+        } else {
+            acc.mood_seed = Some(ms);
+        }
+    }
+    if let Some(ls) = v["language"].as_str().and_then(wire_language_seed) {
+        if let Some(prev) = acc.lang_seed {
+            if prev != ls {
+                acc.lang_mixed = true;
+            }
+        } else {
+            acc.lang_seed = Some(ls);
+        }
+    }
+}
+
+/// Превращает синтетические зёрна (`track:`, `album:`, `artist:`, `playlist:`) в естественные
+/// зёрна Яндекса (с настроением/языком трека и похожими артистами) и помечает исходный трек для исключения из очереди.
+pub fn resolve_wave_seeds(seeds: &[String]) -> ResolvedWaveSeeds {
+    let mut extras = Vec::new();
+    let mut matched: Vec<(&'static str, String)> = Vec::new();
+
+    for seed in seeds {
+        if let Some(tid) = seed.strip_prefix("track:") {
+            if is_synthetic_track_id(tid) {
+                matched.push(("track", tid.to_string()));
+                continue;
+            }
+        } else if let Some(alid) = seed.strip_prefix("album:") {
+            if is_synthetic_album_id(alid) {
+                matched.push(("album", alid.to_string()));
+                continue;
+            }
+        } else if let Some(arid) = seed.strip_prefix("artist:") {
+            if is_synthetic_artist_id(arid) {
+                matched.push(("artist", arid.to_string()));
+                continue;
+            }
+        } else if let Some(rest) = seed.strip_prefix("playlist:") {
+            if let Some(kind) = extract_catalog_playlist_kind(rest) {
+                if catalog_playlist(kind).is_some() {
+                    matched.push(("playlist", kind.to_string()));
+                    continue;
+                }
+            }
+        }
+        push_unique_seed(&mut extras, seed.clone());
+    }
+
+    if matched.is_empty() {
+        return ResolvedWaveSeeds {
+            seeds: seeds.to_vec(),
+            simple_seeds: seeds.to_vec(),
+            fallback_seeds: vec![crate::api::MY_WAVE.to_string()],
+            excluded_track_ids: HashSet::new(),
+            target_energy: None,
+            target_bpm: None,
+            synthetic: false,
+        };
+    }
+
+    let mut excluded_track_ids = HashSet::new();
+    let mut acc = WaveSeedAcc::default();
+
+    for (kind, id) in matched {
+        match kind {
+            "track" => {
+                excluded_track_ids.insert(id.clone());
+                inspect_catalog_track_for_wave(&id, true, &mut acc);
+            }
+            "album" => {
+                if let Some(alb) = catalog_album_json(&id) {
+                    if let Some(artists) = alb["artists"].as_array() {
+                        for a in artists {
+                            if let Some(aid) = id_of(a) {
+                                if !aid.is_empty() && !is_synthetic_artist_id(&aid) {
+                                    push_unique_seed(&mut acc.real_artist_ids, aid);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(g) = alb["genre"].as_str() {
+                        let g = g.trim().to_ascii_lowercase();
+                        if !g.is_empty() {
+                            push_unique_seed(&mut acc.genres, g);
+                        }
+                    }
+                }
+                if let Some(volumes) = album_volumes(&id) {
+                    for tid in volumes.into_iter().flatten().take(24) {
+                        inspect_catalog_track_for_wave(&tid, false, &mut acc);
+                    }
+                }
+            }
+            "artist" => {
+                if let Some((art, track_ids, album_ids)) = catalog_artist_json(&id) {
+                    if let Some(similar) = art["similarArtists"].as_array() {
+                        for a in similar {
+                            if let Some(aid) = id_of(a) {
+                                if !aid.is_empty() && !is_synthetic_artist_id(&aid) {
+                                    push_unique_seed(&mut acc.similar_artist_ids, aid);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(genres) = art["genres"].as_array() {
+                        for g in genres.iter().filter_map(Value::as_str) {
+                            let g = g.trim().to_ascii_lowercase();
+                            if !g.is_empty() {
+                                push_unique_seed(&mut acc.genres, g);
+                            }
+                        }
+                    }
+                    for alid in album_ids {
+                        if let Some(alb) = catalog_album_json(&alid) {
+                            if let Some(artists) = alb["artists"].as_array() {
+                                for a in artists {
+                                    if let Some(aid) = id_of(a) {
+                                        if !aid.is_empty() && !is_synthetic_artist_id(&aid) {
+                                            push_unique_seed(&mut acc.real_artist_ids, aid);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(g) = alb["genre"].as_str() {
+                                let g = g.trim().to_ascii_lowercase();
+                                if !g.is_empty() {
+                                    push_unique_seed(&mut acc.genres, g);
+                                }
+                            }
+                        }
+                    }
+                    for tid in track_ids.into_iter().take(24) {
+                        inspect_catalog_track_for_wave(&tid, false, &mut acc);
+                    }
+                }
+            }
+            "playlist" => {
+                if let Some((fields, tids)) = catalog_playlist(&id) {
+                    if let Some(genres) = fields.get("genres").and_then(Value::as_array) {
+                        for g in genres.iter().filter_map(Value::as_str) {
+                            let g = g.trim().to_ascii_lowercase();
+                            if !g.is_empty() {
+                                push_unique_seed(&mut acc.genres, g);
+                            }
+                        }
+                    }
+                    for tid in tids.into_iter().take(24) {
+                        inspect_catalog_track_for_wave(&tid, false, &mut acc);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut setting_seeds = Vec::new();
+    if !acc.mood_mixed {
+        if let Some(ms) = acc.mood_seed {
+            if !extras.iter().any(|e| e.starts_with("settingMoodEnergy:")) {
+                setting_seeds.push(ms.to_string());
+            }
+        }
+    }
+    if !acc.lang_mixed {
+        if let Some(ls) = acc.lang_seed {
+            if !extras.iter().any(|e| e.starts_with("settingLanguage:")) {
+                setting_seeds.push(ls.to_string());
+            }
+        }
+    }
+
+    let mut primary = Vec::new();
+    let simple_base: String;
+    if !acc.real_track_ids.is_empty() {
+        for tid in sample_distinct_strings(&acc.real_track_ids, acc.real_track_ids.len().min(5)) {
+            push_unique_seed(&mut primary, format!("track:{tid}"));
+        }
+        simple_base = format!("track:{}", acc.real_track_ids[0]);
+    } else if !acc.real_artist_ids.is_empty() {
+        let main_artist = &acc.real_artist_ids[0];
+        push_unique_seed(&mut primary, format!("artist:{main_artist}"));
+        for aid in acc.real_artist_ids.iter().skip(1).take(1) {
+            push_unique_seed(&mut primary, format!("artist:{aid}"));
+        }
+        let sim_pool: Vec<String> = acc
+            .similar_artist_ids
+            .iter()
+            .filter(|sid| !acc.real_artist_ids.contains(sid))
+            .cloned()
+            .collect();
+        let need = 3usize.saturating_sub(primary.len());
+        for sid in sample_distinct_strings(&sim_pool, need) {
+            push_unique_seed(&mut primary, format!("artist:{sid}"));
+        }
+        simple_base = format!("artist:{main_artist}");
+    } else if !acc.similar_artist_ids.is_empty() {
+        for sid in sample_distinct_strings(&acc.similar_artist_ids, 3) {
+            push_unique_seed(&mut primary, format!("artist:{sid}"));
+        }
+        simple_base = format!("artist:{}", acc.similar_artist_ids[0]);
+    } else if let Some(g) = acc.genres.first() {
+        primary.push(format!("genre:{g}"));
+        simple_base = format!("genre:{g}");
+    } else {
+        primary.push(crate::api::MY_WAVE.to_string());
+        simple_base = crate::api::MY_WAVE.to_string();
+    }
+
+    if primary != [crate::api::MY_WAVE.to_string()] {
+        for s in &setting_seeds {
+            push_unique_seed(&mut primary, s.clone());
+        }
+    }
+    for e in &extras {
+        push_unique_seed(&mut primary, e.clone());
+    }
+
+    let mut simple_seeds = vec![simple_base];
+    for e in &extras {
+        push_unique_seed(&mut simple_seeds, e.clone());
+    }
+
+    let mut fallback_seeds = vec![crate::api::MY_WAVE.to_string()];
+    for s in setting_seeds {
+        push_unique_seed(&mut fallback_seeds, s);
+    }
+    for e in extras {
+        push_unique_seed(&mut fallback_seeds, e);
+    }
+
+    ResolvedWaveSeeds {
+        seeds: primary,
+        simple_seeds,
+        fallback_seeds,
+        excluded_track_ids,
+        target_energy: acc.target_energy,
+        target_bpm: acc.target_bpm,
+        synthetic: true,
+    }
+}
+
+/// Убирает исходный трек из стартовой порции волны, мягко приоритизирует треки, близкие
+/// по энергии/темпу к целевому, добавляет небольшой разброс и разносит одинаковых артистов.
+pub fn shape_synthetic_wave_tracks(
+    tracks: Vec<crate::api::Track>,
+    resolved: &ResolvedWaveSeeds,
+) -> Vec<crate::api::Track> {
+    let mut seen = HashSet::new();
+    let filtered: Vec<crate::api::Track> = tracks
+        .into_iter()
+        .filter(|t| !resolved.excluded_track_ids.contains(&t.id) && seen.insert(t.id.clone()))
+        .collect();
+    if filtered.len() < 3 {
+        return filtered;
+    }
+
+    let n = filtered.len() as f32;
+    let mut ranked: Vec<(f32, crate::api::Track)> = filtered
+        .into_iter()
+        .enumerate()
+        .map(|(idx, track)| {
+            let mut score = ((n - idx as f32) / n) * 0.25 + wave_rand_sym(0.35);
+            if let (Some(te), Some(wp)) = (resolved.target_energy, track.wave_params.as_ref()) {
+                if wp.energy.is_finite() {
+                    score += (1.0 - (wp.energy - te).abs() * 2.2).max(0.0) * 0.65;
+                }
+            }
+            if let (Some(tb), Some(wp)) = (resolved.target_bpm, track.wave_params.as_ref()) {
+                if tb >= 30.0 && wp.bpm >= 30.0 {
+                    let b_diff = (wp.bpm - tb)
+                        .abs()
+                        .min((wp.bpm - tb * 0.5).abs())
+                        .min((wp.bpm - tb * 2.0).abs());
+                    score += (1.0 - b_diff / 45.0).max(0.0) * 0.25;
+                }
+            }
+            (score, track)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut remaining: Vec<crate::api::Track> = ranked.into_iter().map(|(_, t)| t).collect();
+    let mut out = Vec::with_capacity(remaining.len());
+
+    fn primary_artist_key(t: &crate::api::Track) -> String {
+        if let Some((name, id)) = t.artist_list.first() {
+            if !id.is_empty() {
+                return format!("id:{id}");
+            }
+            let n = name.trim().to_ascii_lowercase();
+            if !n.is_empty() {
+                return format!("name:{n}");
+            }
+        }
+        let first = t.artists.split(',').next().unwrap_or("").trim().to_ascii_lowercase();
+        if first.is_empty() { String::new() } else { format!("name:{first}") }
+    }
+
+    while !remaining.is_empty() {
+        let last_key = out.last().map(primary_artist_key).unwrap_or_default();
+        let idx = remaining
+            .iter()
+            .position(|t| {
+                let k = primary_artist_key(t);
+                last_key.is_empty() || k.is_empty() || k != last_key
+            })
+            .unwrap_or(0);
+        out.push(remaining.remove(idx));
+    }
+    out
+}
+
+/// Обновляет метаданные трека актуальной подменой / каталогом Tune.
+pub fn refresh_track_metadata(track: &crate::api::Track) -> crate::api::Track {
+    let mut out = track.clone();
+    let raw = if is_synthetic_track_id(&track.id) {
+        catalog_track_json(&track.id)
+    } else {
+        spoof(Kind::Track, &track.id).map(Value::Object)
+    };
+    if let Some(v) = raw {
+        if let Some(title) = v["title"].as_str().filter(|s| !s.trim().is_empty()) {
+            out.title = title.to_string();
+        }
+        if let Some(arr) = v["artists"].as_array().filter(|a| !a.is_empty()) {
+            let names: Vec<&str> = arr.iter().filter_map(|a| a["name"].as_str()).collect();
+            if !names.is_empty() {
+                out.artists = names.join(", ");
+            }
+            let list: Vec<(String, String)> = arr
+                .iter()
+                .filter_map(|a| Some((a["name"].as_str()?.to_string(), id_of(a).unwrap_or_default())))
+                .collect();
+            if !list.is_empty() {
+                out.artist_list = list;
+            }
+        }
+        if let Some(cover) = v["coverUri"].as_str().filter(|s| !s.is_empty()) {
+            out.cover = Some(cover.to_string());
+        }
+        if let Some(cw) = v["contentWarning"].as_str() {
+            out.explicit = cw == "explicit";
+        }
+        if let Some(genres) = v["genres"].as_array() {
+            let parsed: Vec<String> = genres
+                .iter()
+                .filter_map(|g| g.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parsed.is_empty() {
+                out.genres = parsed;
+            }
+        }
+        if let Some(year) = v["year"]
+            .as_u64()
+            .or_else(|| v["albums"][0]["year"].as_u64())
+            .and_then(|y| u32::try_from(y).ok())
+            .filter(|&y| y > 0)
+        {
+            out.year = Some(year);
+        }
+        if let Some(lang) = v["language"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.language = Some(lang.to_ascii_lowercase());
+        }
+        if let Some(similar) = v["similarArtists"].as_array() {
+            let ids: Vec<String> = similar.iter().filter_map(id_of).collect();
+            if !ids.is_empty() {
+                out.similar_artists = ids;
+            }
+        }
+    }
+    if file(&track.id).is_some() {
+        out.unavailable = false;
+    }
+    out
 }
 
 fn search_tokens(text: &str) -> Vec<String> {
@@ -750,6 +1398,22 @@ fn parse_metadata_into(list: &Value, out: &mut List) {
             }
         }
     }
+    for (from_raw, to_raw) in list["trackRedirects"].as_object().into_iter().flatten() {
+        let from = from_raw.trim();
+        let Some(to) = to_raw.as_str().map(str::trim) else {
+            continue;
+        };
+        if !from.is_empty()
+            && !to.is_empty()
+            && from != to
+            && is_synthetic_track_id(from)
+            && is_id(to)
+        {
+            out.track_redirects
+                .entry(from.to_string())
+                .or_insert_with(|| to.to_string());
+        }
+    }
 }
 
 fn parse_storages_into(list: &Value, out: &mut List) {
@@ -764,6 +1428,18 @@ fn parse_storages_into(list: &Value, out: &mut List) {
                         .insert("durationMs".into(), ms.into());
                 }
             };
+            let mut record_audio_meta = |id: &str, entry: &Value| {
+                if let Some(rev) = entry.get("rev").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    out.revs.insert(id.to_string(), rev.to_string());
+                } else {
+                    out.revs.remove(id);
+                }
+                if let Some(ms) = entry.get("durationMs").and_then(Value::as_u64).filter(|&d| d > 0) {
+                    out.durations.insert(id.to_string(), ms);
+                } else {
+                    out.durations.remove(id);
+                }
+            };
             if !template.is_empty() {
                 for entry in storage["trackIds"].as_array().into_iter().flatten() {
                     let Some(id) = (if entry.is_object() {
@@ -775,6 +1451,7 @@ fn parse_storages_into(list: &Value, out: &mut List) {
                         continue;
                     };
                     duration(&id, entry);
+                    record_audio_meta(&id, entry);
                     out.files.insert(id.clone(), template.replace("%%", &id));
                 }
             }
@@ -798,6 +1475,7 @@ fn parse_storages_into(list: &Value, out: &mut List) {
                 duration(id, entry);
                 if !url.is_empty() {
                     out.files.insert(id.clone(), url);
+                    record_audio_meta(id, entry);
                 }
             }
         }
@@ -834,6 +1512,37 @@ fn finalize_album_links(out: &mut List) {
         out.track_albums
             .entry(track)
             .or_insert((album_id, album_title));
+    }
+    if !out.track_redirects.is_empty() {
+        let mut snapshot = out.track_redirects.clone();
+        snapshot.retain(|from, _| !out.tracks.contains_key(from) && !out.files.contains_key(from));
+        let mut clean = HashMap::with_capacity(snapshot.len());
+        for from in snapshot.keys() {
+            let mut cur = from.as_str();
+            let mut seen = HashSet::new();
+            let mut valid = true;
+            for _ in 0..8 {
+                if !seen.insert(cur) {
+                    valid = false;
+                    break;
+                }
+                let Some(next) = snapshot.get(cur) else {
+                    break;
+                };
+                cur = next.as_str();
+            }
+            if !valid || cur == from.as_str() || snapshot.contains_key(cur) {
+                continue;
+            }
+            if is_synthetic_track_id(cur)
+                && !out.tracks.contains_key(cur)
+                && !out.files.contains_key(cur)
+            {
+                continue;
+            }
+            clean.insert(from.clone(), cur.to_string());
+        }
+        out.track_redirects = clean;
     }
 }
 
@@ -925,7 +1634,7 @@ fn fetch_from(
         .build()
         .into();
     let mut error = String::new();
-    for mirror in std::iter::once(first).chain(0..mirrors.len()) {
+    for mirror in std::iter::once(first).chain((0..mirrors.len()).filter(|&i| i != first)) {
         let base_url = format!("{}list_v2.json", mirrors[mirror]);
         let url = if bust_cache && base_url.starts_with("https://raw.githubusercontent.com/") {
             format!("{base_url}?t={}", now())
@@ -2457,6 +3166,249 @@ impl LocalLibrary {
         }
         false
     }
+
+    fn resolve_redirect(id: &str, redirects: &HashMap<String, String>) -> Option<String> {
+        let mut cur = id;
+        let mut seen = HashSet::new();
+        for _ in 0..8 {
+            if !seen.insert(cur) {
+                return None;
+            }
+            let Some(next) = redirects.get(cur) else {
+                break;
+            };
+            cur = next.as_str();
+        }
+        if cur != id && !redirects.contains_key(cur) {
+            Some(cur.to_string())
+        } else {
+            None
+        }
+    }
+
+    fn pin_is_dead_synthetic(
+        key: &str,
+        active_tracks: &HashSet<String>,
+        active_albums: &HashSet<String>,
+        active_artists: &HashSet<String>,
+        active_playlists: &HashSet<String>,
+    ) -> bool {
+        let id = key.rsplit(':').next().unwrap_or("");
+        if key.starts_with("album:") {
+            is_synthetic_album_id(id) && !active_albums.contains(id)
+        } else if key.starts_with("artist:") {
+            is_synthetic_artist_id(id) && !active_artists.contains(id)
+        } else if key.starts_with("playlist:") {
+            is_synthetic_playlist_id(id) && !active_playlists.contains(id)
+        } else if key.starts_with("track:") {
+            is_synthetic_track_id(id) && !active_tracks.contains(id)
+        } else {
+            false
+        }
+    }
+
+    fn reconcile_with_catalog(
+        &mut self,
+        active_tracks: &HashSet<String>,
+        active_albums: &HashSet<String>,
+        active_artists: &HashSet<String>,
+        active_playlists: &HashSet<String>,
+        redirects: &HashMap<String, String>,
+    ) -> CatalogReconcileResult {
+        let mut res = CatalogReconcileResult {
+            active_track_ids: active_tracks.clone(),
+            track_redirects: redirects.clone(),
+            ..CatalogReconcileResult::default()
+        };
+
+        let dead_likes: Vec<String> = self
+            .liked_tracks
+            .iter()
+            .filter(|id| is_synthetic_track_id(id) && !active_tracks.contains(*id))
+            .cloned()
+            .collect();
+        for id in dead_likes {
+            self.set_track_liked(&id, false);
+            res.changed = true;
+            if let Some(target) = Self::resolve_redirect(&id, redirects) {
+                if is_synthetic_track_id(&target) {
+                    if active_tracks.contains(&target) && !self.liked_tracks.contains(&target) {
+                        self.set_track_liked(&target, true);
+                    }
+                } else if !res.redirected_yandex_likes.contains(&target) {
+                    res.redirected_yandex_likes.push(target);
+                }
+            }
+        }
+
+        let dead_dislikes: Vec<String> = self
+            .disliked_tracks
+            .iter()
+            .filter(|id| is_synthetic_track_id(id) && !active_tracks.contains(*id))
+            .cloned()
+            .collect();
+        for id in dead_dislikes {
+            self.set_track_disliked(&id, false);
+            res.changed = true;
+            if let Some(target) = Self::resolve_redirect(&id, redirects) {
+                if is_synthetic_track_id(&target) {
+                    if active_tracks.contains(&target) && !self.disliked_tracks.contains(&target) {
+                        self.set_track_disliked(&target, true);
+                    }
+                } else if !res.redirected_yandex_dislikes.contains(&target) {
+                    res.redirected_yandex_dislikes.push(target);
+                }
+            }
+        }
+
+        let pl_keys: Vec<String> = self.playlist_tracks_lww.keys().cloned().collect();
+        for pl_key in pl_keys {
+            let dead_tids: Vec<String> = self
+                .playlist_tracks_lww
+                .get(&pl_key)
+                .map(|entry| {
+                    entry
+                        .tracks
+                        .iter()
+                        .filter(|tid| is_synthetic_track_id(tid) && !active_tracks.contains(*tid))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            for tid in dead_tids {
+                if self.remove_playlist_track(&pl_key, &tid) {
+                    res.changed = true;
+                }
+                if let Some(target) = Self::resolve_redirect(&tid, redirects) {
+                    if is_synthetic_track_id(&target) {
+                        if active_tracks.contains(&target) {
+                            let already = self
+                                .playlist_tracks_lww
+                                .get(&pl_key)
+                                .is_some_and(|e| e.tracks.contains(&target));
+                            if !already {
+                                self.add_playlist_track(&pl_key, &target);
+                            }
+                        }
+                    } else {
+                        let pair = (pl_key.clone(), target);
+                        if !res.redirected_yandex_playlist_tracks.contains(&pair) {
+                            res.redirected_yandex_playlist_tracks.push(pair);
+                        }
+                    }
+                }
+            }
+        }
+
+        let dead_albums: Vec<String> = self
+            .liked_albums
+            .iter()
+            .filter(|id| is_synthetic_album_id(id) && !active_albums.contains(*id))
+            .cloned()
+            .collect();
+        for id in dead_albums {
+            self.set_album_liked(&id, false);
+            res.changed = true;
+        }
+
+        let dead_artists: Vec<String> = self
+            .liked_artists
+            .iter()
+            .filter(|id| is_synthetic_artist_id(id) && !active_artists.contains(*id))
+            .cloned()
+            .collect();
+        for id in dead_artists {
+            self.set_artist_liked(&id, false);
+            res.changed = true;
+        }
+
+        let dead_disliked_artists: Vec<String> = self
+            .disliked_artists
+            .iter()
+            .filter(|id| is_synthetic_artist_id(id) && !active_artists.contains(*id))
+            .cloned()
+            .collect();
+        for id in dead_disliked_artists {
+            self.set_artist_disliked(&id, false);
+            res.changed = true;
+        }
+
+        let dead_playlists: Vec<String> = self
+            .liked_playlists
+            .iter()
+            .filter(|key| {
+                let id = key.rsplit(':').next().unwrap_or("");
+                is_synthetic_playlist_id(id) && !active_playlists.contains(id)
+            })
+            .cloned()
+            .collect();
+        for key in dead_playlists {
+            self.set_playlist_liked(&key, false);
+            res.changed = true;
+        }
+
+        let dead_pins: Vec<String> = self
+            .pins
+            .iter()
+            .filter(|key| {
+                Self::pin_is_dead_synthetic(
+                    key,
+                    active_tracks,
+                    active_albums,
+                    active_artists,
+                    active_playlists,
+                )
+            })
+            .cloned()
+            .collect();
+        for key in dead_pins {
+            self.set_pin(&key, false);
+            res.changed = true;
+        }
+
+        let mut history_dirty = false;
+        let dead_hist: Vec<(String, u64)> = self
+            .history_lww
+            .iter()
+            .filter(|(id, _)| is_synthetic_track_id(id) && !active_tracks.contains(*id))
+            .map(|(id, ts)| (id.clone(), *ts))
+            .collect();
+        for (id, ts) in dead_hist {
+            self.history_lww.remove(&id);
+            history_dirty = true;
+            if let Some(target) = Self::resolve_redirect(&id, redirects) {
+                if is_synthetic_track_id(&target) && active_tracks.contains(&target) {
+                    self.record_history_at(&target, ts);
+                }
+            }
+        }
+        let dead_rpts: Vec<String> = self
+            .remote_play_times
+            .keys()
+            .filter(|id| is_synthetic_track_id(id) && !active_tracks.contains(*id))
+            .cloned()
+            .collect();
+        for id in dead_rpts {
+            self.remote_play_times.remove(&id);
+            history_dirty = true;
+        }
+        if history_dirty {
+            self.rebuild_active_lists();
+            res.changed = true;
+        }
+
+        res
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogReconcileResult {
+    pub changed: bool,
+    pub redirected_yandex_likes: Vec<String>,
+    pub redirected_yandex_dislikes: Vec<String>,
+    pub redirected_yandex_playlist_tracks: Vec<(String, String)>,
+    pub active_track_ids: HashSet<String>,
+    pub track_redirects: HashMap<String, String>,
 }
 
 fn local_lib_path() -> std::path::PathBuf {
@@ -3010,24 +3962,58 @@ pub fn set_local_pin(key: &str, pinned: bool) -> Result<(), String> {
     })
 }
 
+pub fn reconcile_catalog_lifecycle() -> Option<CatalogReconcileResult> {
+    if !catalog_enabled() || !CATALOG_NET_LOADED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let catalog = LIST_CATALOG.read().unwrap().clone()?;
+    if catalog.tracks.is_empty() || catalog.files.is_empty() {
+        return None;
+    }
+    let active_tracks: HashSet<String> = catalog
+        .tracks
+        .keys()
+        .chain(catalog.files.keys())
+        .cloned()
+        .collect();
+    let active_albums: HashSet<String> = catalog.albums.keys().cloned().collect();
+    let active_artists: HashSet<String> = catalog
+        .artists
+        .keys()
+        .chain(catalog.inserts.keys())
+        .cloned()
+        .collect();
+    let active_playlists: HashSet<String> = catalog.playlists.keys().cloned().collect();
+    let redirects = catalog.track_redirects.clone();
+
+    let mut out = CatalogReconcileResult::default();
+    let _ = mutate_local_lib(|lib| {
+        out = lib.reconcile_with_catalog(
+            &active_tracks,
+            &active_albums,
+            &active_artists,
+            &active_playlists,
+            &redirects,
+        );
+        out.changed
+    });
+    Some(out)
+}
+
 /// Читает списки с диска и запускает фоновое обновление FckCensor и каталога Tune.
 pub fn start() {
     read_own();
     read_local_library();
-    let (at, mut mirror) = read_cache_into(cache_path(), &FCK_RAW, MIRRORS.len()).unwrap_or((0, 0));
-    let (_cat_at, mut cat_mirror) =
-        read_cache_into(catalog_cache_path(), &CATALOG_RAW, CATALOG_MIRRORS.len()).unwrap_or((0, 0));
+    let (at, _) = read_cache_into(cache_path(), &FCK_RAW, MIRRORS.len()).unwrap_or((0, 0));
+    let _ = read_cache_into(catalog_cache_path(), &CATALOG_RAW, CATALOG_MIRRORS.len());
     rebuild_lists();
 
     std::thread::spawn(move || {
         let mut wait = Duration::from_secs(REFRESH.as_secs().saturating_sub(now().saturating_sub(at)));
         loop {
             std::thread::sleep(wait);
-            wait = match fetch_from(&MIRRORS, mirror, &FCK_RAW, cache_path(), false) {
-                Ok(used) => {
-                    mirror = used;
-                    REFRESH
-                }
+            wait = match fetch_from(&MIRRORS, 0, &FCK_RAW, cache_path(), false) {
+                Ok(_) => REFRESH,
                 Err(e) => {
                     crate::api::log(&format!("Список FckCensor не скачался: {e}"));
                     RETRY
@@ -3042,13 +4028,15 @@ pub fn start() {
             std::thread::sleep(wait);
             wait = match fetch_from(
                 &CATALOG_MIRRORS,
-                cat_mirror,
+                0,
                 &CATALOG_RAW,
                 catalog_cache_path(),
                 true,
             ) {
-                Ok(used) => {
-                    cat_mirror = used;
+                Ok(_) => {
+                    if !CATALOG_NET_LOADED.swap(true, Ordering::Relaxed) {
+                        VERSION.fetch_add(1, Ordering::Relaxed);
+                    }
                     CATALOG_REFRESH
                 }
                 Err(e) => {
@@ -3514,5 +4502,194 @@ mod tests {
 
         let (reloaded, _) = LocalLibrary::from_value_at(&capped.to_value(), ts);
         assert_eq!(reloaded.remote_play_times, capped.remote_play_times);
+    }
+
+    #[test]
+    fn catalog_wave_track_ids_excludes_non_synthetic_ids() {
+        let prev_cat = CATALOG_RAW.read().unwrap().clone();
+        let prev_fck = FCK_RAW.read().unwrap().clone();
+        let prev_en = ENABLED.load(Ordering::Relaxed);
+        let prev_cat_en = CATALOG_ENABLED.load(Ordering::Relaxed);
+
+        let sample = json!({
+            "version": 2,
+            "sources": [{
+                "tracks": {
+                    "29863097": { "title": "Tekken Thug" },
+                    "9000000002": { "title": "Первомай" }
+                },
+                "tracksStorages": [{
+                    "urlTemplate": "https://example.com/%%.mp3",
+                    "tracks": {
+                        "29863097": { "url": "29863097" },
+                        "9000000002": { "url": "9000000002" }
+                    }
+                }]
+            }]
+        });
+        *CATALOG_RAW.write().unwrap() = Some((sample, 0));
+        *FCK_RAW.write().unwrap() = None;
+        CATALOG_ENABLED.store(true, Ordering::Relaxed);
+        ENABLED.store(true, Ordering::Relaxed);
+        rebuild_lists();
+
+        let ids = catalog_wave_track_ids();
+        assert_eq!(ids, vec!["9000000002".to_string()]);
+
+        let resolved_track = resolve_wave_seeds(&["track:9000000002".to_string()]);
+        assert!(resolved_track.synthetic);
+        assert!(resolved_track.excluded_track_ids.contains("9000000002"));
+        assert!(!resolved_track.seeds.is_empty());
+        assert_eq!(
+            canonical_audio_url("9000000002").as_deref(),
+            Some("https://example.com/9000000002.mp3")
+        );
+
+        *CATALOG_RAW.write().unwrap() = prev_cat;
+        *FCK_RAW.write().unwrap() = prev_fck;
+        ENABLED.store(prev_en, Ordering::Relaxed);
+        CATALOG_ENABLED.store(prev_cat_en, Ordering::Relaxed);
+        rebuild_lists();
+    }
+
+    #[test]
+    fn canonical_audio_rev_and_duration_respect_catalog_override() {
+        let prev_cat = CATALOG_RAW.read().unwrap().clone();
+        let prev_fck = FCK_RAW.read().unwrap().clone();
+        let prev_en = ENABLED.load(Ordering::Relaxed);
+        let prev_cat_en = CATALOG_ENABLED.load(Ordering::Relaxed);
+
+        let fck = json!({
+            "version": 2,
+            "sources": [{
+                "tracks": { "1": { "title": "Fck", "durationMs": 200_000 } },
+                "tracksStorages": [{
+                    "urlTemplate": "https://fck.example.org/%%.mp3",
+                    "tracks": { "1": { "url": "1", "durationMs": 200_000, "rev": "fck-rev" } }
+                }]
+            }]
+        });
+        let cat = json!({
+            "version": 2,
+            "sources": [{
+                "tracks": { "9000000048": { "title": "erdtree", "durationMs": 90_419 } },
+                "tracksStorages": [{
+                    "urlTemplate": "https://cat.example.org/%%.mp3",
+                    "tracks": {
+                        "1": { "url": "1", "durationMs": 210_000 },
+                        "9000000048": { "url": "9000000048", "durationMs": 90_419, "rev": "rev-erdtree" }
+                    }
+                }]
+            }]
+        });
+        *FCK_RAW.write().unwrap() = Some((fck, 0));
+        *CATALOG_RAW.write().unwrap() = Some((cat, 0));
+        ENABLED.store(true, Ordering::Relaxed);
+        CATALOG_ENABLED.store(true, Ordering::Relaxed);
+        rebuild_lists();
+
+        // Catalog overrides FckCensor audio without rev, clearing stale fck-rev.
+        assert_eq!(canonical_audio_rev("1"), None);
+        assert_eq!(canonical_audio_duration_ms("1"), Some(210_000));
+        assert_eq!(canonical_audio_rev("9000000048").as_deref(), Some("rev-erdtree"));
+        assert_eq!(canonical_audio_duration_ms("9000000048"), Some(90_419));
+
+        *CATALOG_RAW.write().unwrap() = prev_cat;
+        *FCK_RAW.write().unwrap() = prev_fck;
+        ENABLED.store(prev_en, Ordering::Relaxed);
+        CATALOG_ENABLED.store(prev_cat_en, Ordering::Relaxed);
+        rebuild_lists();
+    }
+
+    #[test]
+    fn catalog_lifecycle_redirects_and_prunes_dead_synthetic_items() {
+        let list = json!({
+            "version": 2,
+            "trackRedirects": {
+                "9000000051": "9000000090",
+                "9000000090": "29863102",
+                "9000000052": "9000000060",
+                "9000000061": "9000000999",
+                "9000000060": "29863097"
+            },
+            "sources": [{
+                "tracks": {
+                    "9000000060": { "title": "Active Synth", "artists": [] }
+                },
+                "albums": {
+                    "900000001": { "title": "Active Album", "volumes": [[9000000060u64]] }
+                },
+                "artists": {
+                    "90000001": { "name": "Active Artist" }
+                },
+                "playlists": {
+                    "9000001": { "title": "Active Playlist" }
+                },
+                "tracksStorages": [{
+                    "urlTemplate": "https://cat.example.org/%%.mp3",
+                    "tracks": { "9000000060": { "url": "60" } }
+                }]
+            }]
+        });
+        let parsed = parse_sources(&[&list], 0);
+        assert_eq!(
+            parsed.track_redirects.get("9000000051").map(String::as_str),
+            Some("29863102")
+        );
+        assert_eq!(
+            parsed.track_redirects.get("9000000052").map(String::as_str),
+            Some("9000000060")
+        );
+        assert!(!parsed.track_redirects.contains_key("9000000060"));
+        assert!(!parsed.track_redirects.contains_key("9000000061"));
+
+        let active_tracks: HashSet<String> = parsed.tracks.keys().cloned().collect();
+        let active_albums: HashSet<String> = parsed.albums.keys().cloned().collect();
+        let active_artists: HashSet<String> = parsed.artists.keys().cloned().collect();
+        let active_playlists: HashSet<String> = parsed.playlists.keys().cloned().collect();
+
+        let mut lib = LocalLibrary::default();
+        lib.set_track_disliked("9000000051", true);
+        lib.set_track_liked("9000000051", true);
+        lib.set_track_liked("9000000052", true);
+        lib.set_track_liked("9000000061", true);
+        lib.add_playlist_track("100:5", "9000000051");
+        lib.add_playlist_track("100:5", "9000000060");
+        lib.set_album_liked("900000001", true);
+        lib.set_album_liked("900000002", true);
+        lib.set_artist_liked("90000002", true);
+        lib.set_artist_disliked("90000003", true);
+        lib.set_playlist_liked("9000002", true);
+        lib.set_pin("album:900000002", true);
+        lib.set_pin("album:900000001", true);
+        lib.record_history_at("9000000052", 12345);
+        lib.record_history_at("9000000061", 12346);
+
+        let res = lib.reconcile_with_catalog(
+            &active_tracks,
+            &active_albums,
+            &active_artists,
+            &active_playlists,
+            &parsed.track_redirects,
+        );
+        assert!(res.changed);
+        assert_eq!(res.redirected_yandex_likes, vec!["29863102".to_string()]);
+        assert!(res.redirected_yandex_dislikes.is_empty()); // was overwritten when liked above
+        assert_eq!(
+            res.redirected_yandex_playlist_tracks,
+            vec![("100:5".to_string(), "29863102".to_string())]
+        );
+
+        assert_eq!(lib.liked_tracks, vec!["9000000060".to_string()]);
+        assert!(!lib.liked_tracks_lww["9000000051"].active);
+        assert!(!lib.liked_tracks_lww["9000000061"].active);
+        assert_eq!(lib.playlist_tracks.get("100:5"), Some(&vec!["9000000060".to_string()]));
+        assert_eq!(lib.liked_albums, vec!["900000001".to_string()]);
+        assert!(lib.liked_artists.is_empty());
+        assert!(lib.disliked_artists.is_empty());
+        assert!(lib.liked_playlists.is_empty());
+        assert_eq!(lib.pins, vec!["album:900000001".to_string()]);
+        assert_eq!(lib.history_lww.get("9000000060"), Some(&12345));
+        assert!(!lib.history_lww.contains_key("9000000061"));
     }
 }

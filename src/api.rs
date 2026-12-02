@@ -28,6 +28,14 @@ const FROM: &str = "tune-native";
 /// Ошибка: токен отозвали или он истёк.
 pub const NEED_LOGIN: &str = "NEED_LOGIN";
 
+/// Акустические параметры трека из ответа Волны Яндекса (`sequence[].trackParameters`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WaveTrackParams {
+    pub bpm: f32,
+    pub energy: f32,
+    pub hue: Option<f32>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Track {
     pub id: String,
@@ -67,6 +75,16 @@ pub struct Track {
     pub ugc: bool,
     /// Отрывок из трейлера: играет короткий «умный» фрагмент вместо трека.
     pub smart_preview: bool,
+    /// Коды жанров Яндекса (`albums[0].genre` / `genres` из каталога).
+    pub genres: Vec<String>,
+    /// Год релиза трека или альбома.
+    pub year: Option<u32>,
+    /// Язык вокала из каталога (`russian` | `foreign` | `instrumental`).
+    pub language: Option<String>,
+    /// Параметры Волны Яндекса (`bpm`, `energy`, `hue`), если трек пришёл из `sequence`.
+    pub wave_params: Option<WaveTrackParams>,
+    /// Похожие артисты (ID Яндекса), встроенные в карточку каталога.
+    pub similar_artists: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -441,6 +459,34 @@ fn parse_track(v: &Value) -> Option<Track> {
         _ => return None,
     };
     let artists = v["artists"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str()).collect::<Vec<_>>().join(", ");
+    let mut genres: Vec<String> = v["genres"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g.as_str().map(|s| s.trim().to_ascii_lowercase()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(album_genre) = v["albums"][0]["genre"].as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        if !genres.contains(&album_genre) {
+            genres.push(album_genre);
+        }
+    }
+    let year = v["year"]
+        .as_u64()
+        .or_else(|| v["albums"][0]["year"].as_u64())
+        .and_then(|y| u32::try_from(y).ok())
+        .filter(|&y| y > 0);
+    let language = v["language"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let similar_artists = v["similarArtists"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(id_text)
+        .collect();
     Some(Track {
         ugc: v["trackSource"].as_str() == Some("UGC"),
         id,
@@ -465,6 +511,11 @@ fn parse_track(v: &Value) -> Option<Track> {
         progress: v["streamProgress"]["endPositionSec"].as_f64().map(|x| x as f32),
         published: v["pubDate"].as_str().and_then(release_date),
         finished: v["streamProgress"]["everFinished"].as_bool() == Some(true),
+        genres,
+        year,
+        language,
+        wave_params: None,
+        similar_artists,
     })
 }
 
@@ -1384,8 +1435,21 @@ fn parse_sequence(v: &Value) -> Vec<Track> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|item| parse_track(&item["track"]))
-        .map(|track| Track { batch: batch.clone(), ..track })
+        .filter_map(|item| {
+            let mut track = parse_track(&item["track"])?;
+            track.batch = batch.clone();
+            let tp = &item["trackParameters"];
+            if let (Some(bpm), Some(energy)) = (tp["bpm"].as_f64(), tp["energy"].as_f64()) {
+                if bpm.is_finite() && energy.is_finite() {
+                    track.wave_params = Some(WaveTrackParams {
+                        bpm: bpm as f32,
+                        energy: (energy as f32).clamp(0.0, 1.0),
+                        hue: tp["hue"].as_f64().filter(|h| h.is_finite()).map(|h| h as f32),
+                    });
+                }
+            }
+            Some(track)
+        })
         .collect()
 }
 
@@ -3774,12 +3838,105 @@ pub fn disliked_tracks(uid: &str, limit: usize, token: &str) -> Result<Vec<Track
 
 pub const MY_WAVE: &str = WAVE_SEED;
 
-pub fn wave_new(seeds: &[String], token: &str) -> Result<Wave, String> {
-    let body = json!({ "seeds": seeds, "includeTracksInResponse": true, "allowExplicit": true }).to_string();
-    let v = post("rotor/session/new", "application/json", body, token)?;
+static RECENT_SYNTHETIC_WAVE_IDS: std::sync::Mutex<std::collections::VecDeque<String>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn recent_synthetic_wave_queue() -> Vec<String> {
+    RECENT_SYNTHETIC_WAVE_IDS
+        .lock()
+        .map(|q| q.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn record_synthetic_wave_tracks(tracks: &[Track]) {
+    let real_ids: Vec<String> = tracks
+        .iter()
+        .take(8)
+        .filter(|t| !crate::uncensor::is_synthetic_track_id(&t.id))
+        .map(|t| t.id.clone())
+        .collect();
+    if real_ids.is_empty() {
+        return;
+    }
+    if let Ok(mut q) = RECENT_SYNTHETIC_WAVE_IDS.lock() {
+        for id in real_ids {
+            q.retain(|known| known != &id);
+            q.push_back(id);
+        }
+        while q.len() > 20 {
+            q.pop_front();
+        }
+    }
+}
+
+fn wave_new_raw(seeds: &[String], interactive: bool, queue: &[String], token: &str) -> Result<Wave, String> {
+    let mut payload = json!({
+        "seeds": seeds,
+        "includeTracksInResponse": true,
+        "allowExplicit": true
+    });
+    if interactive {
+        payload["interactive"] = json!(true);
+    }
+    if !queue.is_empty() {
+        payload["queue"] = json!(queue);
+    }
+    let v = post("rotor/session/new", "application/json", payload.to_string(), token)?;
     let v = result(&v);
     let session = v["radioSessionId"].as_str().ok_or("Яндекс не запустил волну")?;
     Ok(Wave { session: session.to_string(), tracks: parse_sequence(v), seeds: wave_seeds(v) })
+}
+
+pub fn wave_new(seeds: &[String], token: &str) -> Result<Wave, String> {
+    let resolved = crate::uncensor::resolve_wave_seeds(seeds);
+    let queue = if resolved.synthetic { recent_synthetic_wave_queue() } else { Vec::new() };
+    let mut wave = match wave_new_raw(&resolved.seeds, resolved.synthetic, &queue, token) {
+        Ok(w) if !w.tracks.is_empty() || !resolved.synthetic => w,
+        Ok(w) => {
+            if resolved.simple_seeds != resolved.seeds {
+                if let Ok(sw) = wave_new_raw(&resolved.simple_seeds, true, &[], token) {
+                    if !sw.tracks.is_empty() {
+                        return finish_synthetic_wave(sw, &resolved);
+                    }
+                }
+            }
+            match wave_new_raw(&resolved.fallback_seeds, true, &[], token) {
+                Ok(fw) if !fw.tracks.is_empty() => fw,
+                _ => wave_new_raw(&[MY_WAVE.to_string()], true, &[], token).unwrap_or(w),
+            }
+        }
+        Err(_) if resolved.synthetic => {
+            if !queue.is_empty() {
+                if let Ok(rw) = wave_new_raw(&resolved.seeds, true, &[], token) {
+                    if !rw.tracks.is_empty() {
+                        return finish_synthetic_wave(rw, &resolved);
+                    }
+                }
+            }
+            if resolved.simple_seeds != resolved.seeds {
+                if let Ok(sw) = wave_new_raw(&resolved.simple_seeds, true, &[], token) {
+                    if !sw.tracks.is_empty() {
+                        return finish_synthetic_wave(sw, &resolved);
+                    }
+                }
+            }
+            match wave_new_raw(&resolved.fallback_seeds, true, &[], token) {
+                Ok(fw) if !fw.tracks.is_empty() => fw,
+                _ => wave_new_raw(&[MY_WAVE.to_string()], true, &[], token)?,
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    if resolved.synthetic {
+        wave = finish_synthetic_wave(wave, &resolved)?;
+    }
+    Ok(wave)
+}
+
+fn finish_synthetic_wave(mut wave: Wave, resolved: &crate::uncensor::ResolvedWaveSeeds) -> Result<Wave, String> {
+    wave.tracks = crate::uncensor::shape_synthetic_wave_tracks(wave.tracks, resolved);
+    record_synthetic_wave_tracks(&wave.tracks);
+    Ok(wave)
 }
 
 /// Затравки сессии: `acceptedSeeds` — `{type, value}`, вместе `user:onyourwave`.
@@ -4912,6 +5069,34 @@ mod tests {
         assert_eq!(details.similar.len(), 1);
         assert_eq!(genre_title(&genres, "allrock").as_deref(), Some("Рок"));
         assert!(parse_details(&Value::Null, &Value::Null, Vec::new()).facts.is_empty());
+    }
+
+    #[test]
+    fn parses_sequence_track_parameters_and_genres() {
+        let payload = json!({
+            "batchId": "b1",
+            "sequence": [{
+                "type": "track",
+                "trackParameters": { "bpm": 128.0, "hue": 210.0, "energy": 0.74 },
+                "track": {
+                    "id": 777,
+                    "title": "Wave Song",
+                    "durationMs": 180000,
+                    "artists": [{"id": 10, "name": "Band"}],
+                    "albums": [{"id": 20, "title": "Alb", "genre": "rusrock", "year": 2022}]
+                }
+            }]
+        });
+        let tracks = parse_sequence(&payload);
+        assert_eq!(tracks.len(), 1);
+        let t = &tracks[0];
+        assert_eq!(t.batch.as_deref(), Some("b1"));
+        assert_eq!(t.genres, vec!["rusrock".to_string()]);
+        assert_eq!(t.year, Some(2022));
+        assert_eq!(
+            t.wave_params,
+            Some(WaveTrackParams { bpm: 128.0, energy: 0.74, hue: Some(210.0) })
+        );
     }
 
     #[test]

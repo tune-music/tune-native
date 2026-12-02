@@ -30,6 +30,9 @@ pub struct Saved {
     pub bitrate: u64,
     pub quality: String,
     pub bytes: u64,
+    pub source_url: Option<String>,
+    pub audio_rev: Option<String>,
+    pub audio_duration_ms: Option<u64>,
 }
 
 impl Saved {
@@ -57,7 +60,23 @@ fn cover_path(id: &str) -> PathBuf {
 }
 
 fn value(saved: &Saved) -> Value {
-    json!({ "track": session::track_value(&saved.track), "codec": saved.codec, "bitrate": saved.bitrate, "quality": saved.quality, "bytes": saved.bytes })
+    let mut obj = json!({
+        "track": session::track_value(&saved.track),
+        "codec": saved.codec,
+        "bitrate": saved.bitrate,
+        "quality": saved.quality,
+        "bytes": saved.bytes,
+    });
+    if let Some(url) = &saved.source_url {
+        obj["source_url"] = Value::String(url.clone());
+    }
+    if let Some(rev) = &saved.audio_rev {
+        obj["audio_rev"] = Value::String(rev.clone());
+    }
+    if let Some(dur) = saved.audio_duration_ms {
+        obj["audio_duration_ms"] = json!(dur);
+    }
+    obj
 }
 
 fn from(v: &Value) -> Option<Saved> {
@@ -67,6 +86,9 @@ fn from(v: &Value) -> Option<Saved> {
         bitrate: v["bitrate"].as_u64().unwrap_or(0),
         quality: v["quality"].as_str().unwrap_or_default().to_string(),
         bytes: v["bytes"].as_u64().unwrap_or(0),
+        source_url: v["source_url"].as_str().map(str::to_string),
+        audio_rev: v["audio_rev"].as_str().map(str::to_string),
+        audio_duration_ms: v["audio_duration_ms"].as_u64().filter(|&d| d > 0),
     })
 }
 
@@ -92,9 +114,23 @@ pub fn save(list: &[Saved]) {
 /// Качает трек целиком в выбранном качестве вместе с обложкой. Блокирует поток.
 pub fn download(track: &Track, quality: &str, token: &str) -> Result<Saved, String> {
     fs::create_dir_all(dir()).map_err(|_| "Не удалось создать папку для скачанного".to_string())?;
-    let info = api::file_info(&track.id, quality, token)?;
-    let saved = Saved { track: Track { batch: None, ..track.clone() }, codec: info.codec.clone(), bitrate: info.bitrate, quality: info.quality.clone(), bytes: 0 };
-    let part = dir().join(format!("{}.part", safe(&track.id)));
+    let refreshed = crate::uncensor::refresh_track_metadata(track);
+    let source_url = crate::uncensor::canonical_audio_url(&refreshed.id);
+    let audio_rev = crate::uncensor::canonical_audio_rev(&refreshed.id);
+    let audio_duration_ms = crate::uncensor::canonical_audio_duration_ms(&refreshed.id)
+        .or_else(|| Some(refreshed.duration.as_millis() as u64).filter(|&d| d > 0));
+    let info = api::file_info(&refreshed.id, quality, token)?;
+    let saved = Saved {
+        track: Track { batch: None, ..refreshed.clone() },
+        codec: info.codec.clone(),
+        bitrate: info.bitrate,
+        quality: info.quality.clone(),
+        bytes: 0,
+        source_url,
+        audio_rev,
+        audio_duration_ms,
+    };
+    let part = dir().join(format!("{}.part", safe(&refreshed.id)));
     let bytes = match crate::player::save_file(&info, &part) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -103,8 +139,8 @@ pub fn download(track: &Track, quality: &str, token: &str) -> Result<Saved, Stri
         }
     };
     fs::rename(&part, saved.path()).map_err(|_| "Не удалось сохранить файл трека".to_string())?;
-    if let Some(picture) = track.cover.as_deref().and_then(|uri| api::cover(uri, COVER_SIZE)) {
-        let _ = fs::write(cover_path(&track.id), picture);
+    if let Some(picture) = refreshed.cover.as_deref().and_then(|uri| api::cover(uri, COVER_SIZE)) {
+        let _ = fs::write(cover_path(&refreshed.id), picture);
     }
     Ok(Saved { bytes, ..saved })
 }
