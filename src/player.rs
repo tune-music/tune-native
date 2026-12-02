@@ -266,7 +266,13 @@ pub struct Player {
     /// Сигнал, что устройство пропало и его надо открыть заново.
     device_lost: Sender<()>,
     levels: Arc<[AtomicU32; 3]>,
+    spectrum: Arc<[AtomicU32; SPECTRUM_BANDS]>,
 }
+
+/// Число частотных полос для 16-полосного анализатора спектра (клавиатурный эквалайзер).
+pub const SPECTRUM_BANDS: usize = 16;
+const FFT_SIZE: usize = 1024;
+const FFT_HOP: usize = 512;
 
 /// Устройство только держим живым и из других потоков не трогаем.
 struct SendDevice(#[allow(dead_code)] MixerDeviceSink);
@@ -329,11 +335,153 @@ impl Bands {
     }
 }
 
+/// 16-полосный анализатор спектра на БПФ (512 отсчётов с окном Ханна) без аллокаций в аудиопотоке.
+struct Spectrum {
+    channels: u16,
+    channel: u16,
+    frame: f32,
+    samples: [f32; FFT_SIZE],
+    pos: usize,
+    window: [f32; FFT_SIZE],
+    re: [f32; FFT_SIZE],
+    im: [f32; FFT_SIZE],
+    band_ranges: [(usize, usize); SPECTRUM_BANDS],
+    smoothed: [f32; SPECTRUM_BANDS],
+    out: Arc<[AtomicU32; SPECTRUM_BANDS]>,
+}
+
+impl Spectrum {
+    fn new(channels: ChannelCount, rate: SampleRate, out: Arc<[AtomicU32; SPECTRUM_BANDS]>) -> Self {
+        let rate_f = rate.get().max(8000) as f32;
+        let window = std::array::from_fn(|i| {
+            let phase = std::f32::consts::TAU * i as f32 / (FFT_SIZE - 1) as f32;
+            0.5 * (1.0 - phase.cos())
+        });
+        let f_min = 45.0_f32;
+        let f_max = (rate_f * 0.45).min(14000.0).max(f_min * 2.0);
+        let ratio = (f_max / f_min).powf(1.0 / SPECTRUM_BANDS as f32);
+        let bin_hz = rate_f / FFT_SIZE as f32;
+        let max_bin = FFT_SIZE / 2 - 1;
+        let mut prev_end = 1usize;
+        let mut band_ranges = [(1usize, 1usize); SPECTRUM_BANDS];
+        for (band, slot) in band_ranges.iter_mut().enumerate() {
+            let low_hz = f_min * ratio.powi(band as i32);
+            let high_hz = f_min * ratio.powi(band as i32 + 1);
+            let mut start = (low_hz / bin_hz).floor() as usize;
+            let mut end = (high_hz / bin_hz).ceil() as usize;
+            start = start.max(prev_end).min(max_bin);
+            end = end.max(start).min(max_bin);
+            *slot = (start, end);
+            prev_end = (end + 1).min(max_bin);
+        }
+        Self {
+            channels: channels.get().max(1),
+            channel: 0,
+            frame: 0.0,
+            samples: [0.0; FFT_SIZE],
+            pos: 0,
+            window,
+            re: [0.0; FFT_SIZE],
+            im: [0.0; FFT_SIZE],
+            band_ranges,
+            smoothed: [0.0; SPECTRUM_BANDS],
+            out,
+        }
+    }
+
+    fn push(&mut self, sample: f32) {
+        self.frame += sample;
+        self.channel += 1;
+        if self.channel < self.channels {
+            return;
+        }
+        let mono = self.frame / self.channels as f32;
+        self.frame = 0.0;
+        self.channel = 0;
+
+        self.samples[self.pos] = mono;
+        self.pos += 1;
+        if self.pos < FFT_SIZE {
+            return;
+        }
+        self.compute();
+        self.samples.copy_within(FFT_HOP..FFT_SIZE, 0);
+        self.pos = FFT_SIZE - FFT_HOP;
+    }
+
+    fn compute(&mut self) {
+        for i in 0..FFT_SIZE {
+            self.re[i] = self.samples[i] * self.window[i];
+            self.im[i] = 0.0;
+        }
+        fft_in_place(&mut self.re, &mut self.im);
+
+        let norm = FFT_SIZE as f32 * 0.25;
+        const SMOOTH: f32 = 0.45;
+        for (band, &(start, end)) in self.band_ranges.iter().enumerate() {
+            let mut sum_sq = 0.0f32;
+            for bin in start..=end {
+                let r = self.re[bin];
+                let im = self.im[bin];
+                let mag = (r * r + im * im).sqrt() / norm;
+                sum_sq += mag * mag;
+            }
+            // Суммарная энергия полосы по Парсевалю (без деления на число бинов, чтобы не давить верха).
+            let tilt = 1.0 + (band as f32 / (SPECTRUM_BANDS - 1) as f32) * 0.8;
+            let energy = sum_sq.sqrt() * tilt;
+            self.smoothed[band] += SMOOTH * (energy - self.smoothed[band]);
+            self.out[band].store(self.smoothed[band].to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Итеративное БПФ Кули — Тьюки по основанию 2 на месте.
+fn fft_in_place(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
+    let mut j = 0usize;
+    for i in 1..FFT_SIZE {
+        let mut bit = FFT_SIZE >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= FFT_SIZE {
+        let half = len >> 1;
+        let angle = -std::f32::consts::TAU / len as f32;
+        let (w_step_im, w_step_re) = angle.sin_cos();
+        let mut start = 0usize;
+        while start < FFT_SIZE {
+            let (mut w_re, mut w_im) = (1.0f32, 0.0f32);
+            for k in 0..half {
+                let even = start + k;
+                let odd = even + half;
+                let t_re = w_re * re[odd] - w_im * im[odd];
+                let t_im = w_re * im[odd] + w_im * re[odd];
+                re[odd] = re[even] - t_re;
+                im[odd] = im[even] - t_im;
+                re[even] += t_re;
+                im[even] += t_im;
+                let next_re = w_re * w_step_re - w_im * w_step_im;
+                w_im = w_re * w_step_im + w_im * w_step_re;
+                w_re = next_re;
+            }
+            start += len;
+        }
+        len <<= 1;
+    }
+}
+
 /// Звук плеера на пути к устройству. Оба вывода играют в свой микшер, а устройство только
 /// забирает отсюда сэмплы: при смене устройства новое подхватывает тот же звук с того же места.
 #[derive(Clone)]
 struct Relay {
-    source: Arc<Mutex<(MixerSource, Bands)>>,
+    source: Arc<Mutex<(MixerSource, Bands, Spectrum)>>,
     channels: ChannelCount,
     rate: SampleRate,
 }
@@ -343,10 +491,11 @@ impl Iterator for Relay {
 
     fn next(&mut self) -> Option<Self::Item> {
         let mut output = self.source.lock().unwrap();
-        let (source, bands) = &mut *output;
+        let (source, bands, spectrum) = &mut *output;
         // Пустой микшер кончается, а устройство выкинуло бы его навсегда: вместо конца тишина.
         let sample = source.next().unwrap_or(0.0);
         bands.push(sample);
+        spectrum.push(sample);
         Some(sample)
     }
 }
@@ -577,7 +726,8 @@ impl Player {
         let (channels, rate) = (device.config().channel_count(), device.config().sample_rate());
         let (mixer, source) = rodio::mixer::mixer(channels, rate);
         let levels: Arc<[AtomicU32; 3]> = Arc::default();
-        let relay = Relay { source: Arc::new(Mutex::new((source, Bands::new(channels, rate, levels.clone())))), channels, rate };
+        let spectrum: Arc<[AtomicU32; SPECTRUM_BANDS]> = Arc::default();
+        let relay = Relay { source: Arc::new(Mutex::new((source, Bands::new(channels, rate, levels.clone()), Spectrum::new(channels, rate, spectrum.clone())))), channels, rate };
         device.mixer().add(relay.clone());
         let outputs = [rodio::Player::connect_new(&mixer), rodio::Player::connect_new(&mixer)];
         let slot = Arc::new(Mutex::new(Some(SendDevice(device))));
@@ -601,6 +751,7 @@ impl Player {
             _device: slot,
             device_lost: signal,
             levels,
+            spectrum,
         })
     }
 
@@ -772,6 +923,10 @@ impl Player {
         std::array::from_fn(|band| f32::from_bits(self.levels[band].load(Ordering::Relaxed)))
     }
 
+    pub fn spectrum_handle(&self) -> Arc<[AtomicU32; SPECTRUM_BANDS]> {
+        self.spectrum.clone()
+    }
+
     pub fn hold_next(&self, hold: bool) {
         self.hold.store(hold, Ordering::Release);
     }
@@ -929,5 +1084,49 @@ Content-Length: 1000
         assert_ne!(data, orig);
         Cipher::new(Some(key)).unwrap().apply(&mut data);
         assert_eq!(data, orig);
+    }
+
+    #[test]
+    fn spectrum_detects_sine_band() {
+        use std::num::NonZeroU16;
+        use std::num::NonZeroU32;
+        let out: Arc<[AtomicU32; SPECTRUM_BANDS]> = Arc::default();
+        let rate = 44_100u32;
+        let mut spec = Spectrum::new(NonZeroU16::new(1).unwrap(), NonZeroU32::new(rate).unwrap(), out.clone());
+        for i in 0..(FFT_SIZE * 4) {
+            let s = (std::f32::consts::TAU * 440.0 * i as f32 / rate as f32).sin();
+            spec.push(s);
+        }
+        let bands: [f32; SPECTRUM_BANDS] = std::array::from_fn(|i| f32::from_bits(out[i].load(Ordering::Relaxed)));
+        let peak_band = bands
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap();
+        assert!((4..=8).contains(&peak_band), "440 Hz peaked at band {peak_band}: {bands:?}");
+        assert!(bands[peak_band] > 0.3, "expected strong peak, got {}", bands[peak_band]);
+        assert!(bands[0] < 0.05, "expected low band near zero, got {}", bands[0]);
+        assert!(bands[SPECTRUM_BANDS - 1] < 0.05, "expected high band near zero, got {}", bands[SPECTRUM_BANDS - 1]);
+    }
+
+    #[test]
+    fn spectrum_wideband_energy_not_crushed() {
+        use std::num::{NonZeroU16, NonZeroU32};
+        let out: Arc<[AtomicU32; SPECTRUM_BANDS]> = Arc::default();
+        let rate = 44_100u32;
+        let mut spec = Spectrum::new(NonZeroU16::new(1).unwrap(), NonZeroU32::new(rate).unwrap(), out.clone());
+        for i in 0..(FFT_SIZE * 4) {
+            let t = i as f32 / rate as f32;
+            let s = 0.2 * (std::f32::consts::TAU * 90.0 * t).sin()
+                + 0.2 * (std::f32::consts::TAU * 1000.0 * t).sin()
+                + 0.2 * (std::f32::consts::TAU * 8000.0 * t).sin();
+            spec.push(s);
+        }
+        let bands: [f32; SPECTRUM_BANDS] = std::array::from_fn(|i| f32::from_bits(out[i].load(Ordering::Relaxed)));
+        let low = bands[1..=3].iter().copied().fold(0.0f32, f32::max);
+        let mid = bands[7..=10].iter().copied().fold(0.0f32, f32::max);
+        let high = bands[13..=15].iter().copied().fold(0.0f32, f32::max);
+        assert!(low > 0.08 && mid > 0.08 && high > 0.08, "low={low} mid={mid} high={high}, bands={bands:?}");
     }
 }

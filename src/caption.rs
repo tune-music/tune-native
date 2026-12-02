@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, GetClientRect, IsZoomed, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS,
-    SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_ACTIVATE, WM_MOUSEMOVE,
+    SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_ACTIVATE, WM_ENDSESSION, WM_MOUSEMOVE,
     WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WNDPROC, IDC_HAND, LoadCursorW, SetCursor, WM_SETCURSOR, SIZE_MAXIMIZED, SIZE_RESTORED, WM_EXITSIZEMOVE, WM_SIZE,
 };
 
@@ -226,6 +226,10 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
         }
         WM_ACTIVATE => {
             set(&ACTIVE, wparam & 0xFFFF != 0);
+            unsafe { next(hwnd, message, wparam, lparam) }
+        }
+        WM_ENDSESSION if wparam != 0 => {
+            crate::keylight::restore_from_backup();
             unsafe { next(hwnd, message, wparam, lparam) }
         }
         _ => unsafe { next(hwnd, message, wparam, lparam) },

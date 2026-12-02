@@ -9,6 +9,8 @@ mod sync;
 mod video;
 mod ynison;
 mod discord;
+#[path = "keyboard/mod.rs"]
+mod keylight;
 mod shell;
 mod tray;
 mod uncensor;
@@ -1496,6 +1498,7 @@ struct App {
     /// Статус в Discord: настройки, поток связи и что ему отправлено последним —
     /// трек, играл ли, когда и с какой секунды.
     discord_prefs: discord::Prefs,
+    keyboard_prefs: keylight::Prefs,
     volume_wheel: bool,
     volume_step: u8,
     speed_control: bool,
@@ -1535,6 +1538,9 @@ struct App {
     spoof: Option<SpoofForm>,
     discord: Option<discord::Handle>,
     discord_sent: Option<(String, bool, Instant, f64)>,
+    keyboard: Option<keylight::Handle>,
+    keyboard_lyrics: Option<std::sync::Arc<keylight::LyricsSnap>>,
+    keyboard_last_sync: Option<(String, bool, Instant, f32, bool, keylight::effects::Rgb, u16)>,
     /// Открытая вкладка настроек.
     settings_tab: SettingsTab,
     /// Раскрыто ли колесо и насколько оно уже выехало, от 0 до 1.
@@ -1897,6 +1903,8 @@ enum Message {
     TabOpen(Section),
     WindowPrefSet(settings::WindowPrefs),
     DiscordSet(discord::Prefs),
+    KeyboardSet(keylight::Prefs),
+    KeyboardOpenRgbAddr(String),
     VolumeWheelToggle,
     SpeedControlToggle,
     SpeedStepSet(u8),
@@ -2361,6 +2369,7 @@ impl App {
             catalog: { uncensor::set_catalog_enabled(saved.catalog); saved.catalog },
             window_prefs: saved.window,
             discord_prefs: discord::load(),
+            keyboard_prefs: keylight::load(),
             volume_wheel: saved.volume_wheel,
             volume_step: saved.volume_step,
             speed_control: saved.speed_control,
@@ -2390,6 +2399,9 @@ impl App {
             spoof: None,
             discord: None,
             discord_sent: None,
+            keyboard: None,
+            keyboard_lyrics: None,
+            keyboard_last_sync: None,
             settings_tab: SettingsTab::Main,
             wheel_open: false,
             wheel_reveal: 0.0,
@@ -2524,7 +2536,9 @@ impl App {
     }
 
     fn animating(&self) -> bool {
-        self.ui_animating() || self.clip.as_ref().is_some_and(clips::Watch::moving)
+        self.ui_animating()
+            || self.clip.as_ref().is_some_and(clips::Watch::moving)
+            || (self.section == Section::Settings && self.settings_tab == SettingsTab::Keyboard && (self.keyboard_prefs.enabled || self.is_playing()))
     }
 
     /// Анимации интерфейса: им нужен каждый кадр монитора.
@@ -5185,6 +5199,10 @@ impl App {
                 };
             }
             self.session_store(true);
+            if let Some(mut kb) = self.keyboard.take() {
+                kb.shutdown();
+            }
+            keylight::restore_from_backup();
             tray::sync(false, ui::is_light());
             tray::remove();
             return iced::exit();
@@ -5402,6 +5420,7 @@ impl App {
         }
         tray::sync(self.is_playing(), ui::is_light());
         self.discord_sync(track.as_ref(), playing, position);
+        self.keyboard_sync(track.as_ref(), playing, position);
         Task::batch([task, snap, more, covers, lyrics])
     }
 
@@ -6981,6 +7000,12 @@ impl App {
                 return match result {
                     Ok(found) => {
                         self.lyrics = Some((id, found));
+                        self.keyboard_lyrics = None;
+                        self.keyboard_last_sync = None;
+                        let track = self.current_track().cloned();
+                        let playing = self.active && !self.player.as_ref().is_none_or(Player::is_paused);
+                        let position = self.player.as_ref().filter(|_| self.active).map_or(Duration::ZERO, Player::position);
+                        self.keyboard_sync(track.as_ref(), playing, position);
                         Task::none()
                     }
                     // Текст не главное: хватит надписи, что его нет. Важен только истёкший вход.
@@ -7226,6 +7251,22 @@ impl App {
                 self.discord_prefs = prefs;
                 // Новые настройки — статус собирается заново.
                 self.discord_sent = None;
+            }
+            Message::KeyboardSet(prefs) => {
+                keylight::save(&prefs);
+                if let Some(handle) = &self.keyboard {
+                    handle.set_prefs(prefs.clone());
+                }
+                self.keyboard_prefs = prefs;
+                self.keyboard_last_sync = None;
+                return self.lyrics_sync();
+            }
+            Message::KeyboardOpenRgbAddr(addr) => {
+                self.keyboard_prefs.openrgb_addr = addr;
+                keylight::save(&self.keyboard_prefs);
+                if let Some(handle) = &self.keyboard {
+                    handle.set_prefs(self.keyboard_prefs.clone());
+                }
             }
             Message::WindowPrefSet(prefs) => {
                 if prefs.autostart != self.window_prefs.autostart {
@@ -8626,6 +8667,15 @@ impl App {
                 if self.preview.is_none() {
                     tray::start();
                     self.discord = Some(discord::spawn(self.discord_prefs.clone()));
+                    if !self.keyboard_prefs.enabled {
+                        std::thread::spawn(|| {
+                            keylight::restore_from_backup();
+                        });
+                    }
+                    self.keyboard = Some(keylight::Handle::spawn(
+                        self.keyboard_prefs.clone(),
+                        self.player.as_ref().map(Player::spectrum_handle),
+                    ));
                 }
                 return backdrop;
             }
@@ -9972,9 +10022,15 @@ impl App {
             .into()
     }
 
-    /// Запрашивает текст, когда открыта его страница и сменился трек.
+    /// Запрашивает текст, когда открыта его страница или включена подсветка по тексту, и сменился трек.
     fn lyrics_sync(&mut self) -> Task<Message> {
-        if self.section != Section::Lyrics {
+        let preview_lyrics = self.section == Section::Settings
+            && self.settings_tab == SettingsTab::Keyboard
+            && self.keyboard_prefs.mode.uses_lyrics();
+        let need_lyrics = self.section == Section::Lyrics
+            || (self.keyboard_prefs.enabled && self.keyboard_prefs.mode.uses_lyrics())
+            || preview_lyrics;
+        if !need_lyrics {
             return Task::none();
         }
         let (Some(track), Some(token)) = (self.current_track().cloned(), self.token()) else { return Task::none() };
@@ -10377,6 +10433,84 @@ impl App {
         }
         handle.update(track.map(|track| discord::Track::of(track, playing, position)));
         self.discord_sent = Some((id, playing, Instant::now(), at));
+    }
+
+    /// Синхронизирует поток подсветки клавиатуры: состояние плеера, цвет обложки и текст трека.
+    fn keyboard_sync(&mut self, track: Option<&Track>, playing: bool, position: Duration) {
+        let Some(handle) = &self.keyboard else { return };
+        let preview_visible = self.section == Section::Settings && self.settings_tab == SettingsTab::Keyboard;
+        handle.set_preview_visible(preview_visible);
+
+        if !self.keyboard_prefs.enabled && !preview_visible {
+            return;
+        }
+
+        let id = track.map_or_else(String::new, |t| t.id.clone());
+        let cover = keylight::effects::Rgb::from_iced(self.full_target());
+        let at = position.as_secs_f32();
+
+        // Кэшируем Arc<LyricsSnap>, чтобы не пересобирать вектор строк на каждом кадре.
+        if self.keyboard_lyrics.as_ref().is_some_and(|l| l.track_id != id) {
+            self.keyboard_lyrics = None;
+        }
+        if self.keyboard_lyrics.is_none() && !id.is_empty() {
+            if let Some((_, Some(lyr))) = self.lyrics.as_ref().filter(|(lid, _)| *lid == id) {
+                let synced: Vec<(f32, String)> = lyr
+                    .lines
+                    .iter()
+                    .filter_map(|(t, text)| t.map(|sec| (sec, text.clone())))
+                    .collect();
+                if !synced.is_empty() {
+                    let duration = track.map_or(0.0, |t| t.duration.as_secs_f32());
+                    self.keyboard_lyrics = Some(std::sync::Arc::new(keylight::LyricsSnap {
+                        track_id: id.clone(),
+                        lines: synced,
+                        duration,
+                    }));
+                }
+            }
+        }
+
+        let norm_gain = if self.normalize {
+            track.and_then(|t| t.loudness).map_or(1.0, loudness_gain)
+        } else {
+            1.0
+        };
+        let gain = if self.muted {
+            1.0
+        } else {
+            (self.volume * norm_gain).max(0.05)
+        };
+        let gain_bucket = (gain * 50.0).round() as u16;
+
+        let fresh = match &self.keyboard_last_sync {
+            Some((sent_id, was_playing, when, from_pos, had_lyrics, sent_cover, sent_gain)) => {
+                let expected = if *was_playing { from_pos + when.elapsed().as_secs_f32() } else { *from_pos };
+                *sent_id == id
+                    && *was_playing == playing
+                    && *had_lyrics == self.keyboard_lyrics.is_some()
+                    && *sent_cover == cover
+                    && *sent_gain == gain_bucket
+                    && (!playing || ((expected - at).abs() < 0.7 && when.elapsed() < Duration::from_secs(1)))
+            }
+            None => false,
+        };
+        if fresh {
+            return;
+        }
+
+        let accent = keylight::effects::Rgb::from_iced(ui::c().accent);
+
+        handle.update_playback(keylight::PlaybackSnap {
+            playing: playing && !self.muted,
+            position_secs: at,
+            position_at: Instant::now(),
+            gain,
+            cover,
+            accent,
+            lyrics: self.keyboard_lyrics.clone(),
+        });
+        self.keyboard_last_sync = Some((id, playing, Instant::now(), at, self.keyboard_lyrics.is_some(), cover, gain_bucket));
     }
 
     /// Текст окна — его Windows показывает на панели задач и в Alt+Tab: «Исполнитель — трек»,
@@ -11101,6 +11235,7 @@ impl App {
                 .into()
             }
             SettingsTab::Discord => self.view_discord_settings(),
+            SettingsTab::Keyboard => self.view_keyboard_settings(),
             SettingsTab::Player => {
                 let steps = settings::VOLUME_STEPS.into_iter().fold(row![].spacing(8), |line, step| {
                     line.push(shine(button(text(format!("{step} %")).size(14)).padding([7, 16]).style(ui::chip(step == self.volume_step)).on_press(Message::VolumeStepSet(step)), 18.0))
@@ -11483,6 +11618,206 @@ impl App {
                 labeled("Своё приложение Discord (ID)", "Необязательно: название и так задаётся выше. Пусто — встроенное", field(&prefs.app_id, "1300258490815741952", |p, v| p.app_id = v)),
             ].spacing(8));
         page.into()
+    }
+
+    fn view_keyboard_settings(&self) -> Element<'_, Message> {
+        let prefs = &self.keyboard_prefs;
+        let title = |label| text(label).size(20).font(ui::font_medium()).color(ui::c().text);
+        let with = |change: &dyn Fn(&mut keylight::Prefs)| {
+            let mut next = prefs.clone();
+            change(&mut next);
+            Message::KeyboardSet(next)
+        };
+        let toggle = |label: &'static str, about: &'static str, on: bool, press: Message| -> Element<'_, Message> {
+            let line = row![
+                column![text(label).color(ui::c().text), text(about).size(13).color(ui::c().muted)]
+                    .spacing(2)
+                    .width(Length::Fill),
+                view_switch(Some(on)),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center);
+            glow(button(line).width(Length::Fill).padding(8).style(ui::row).on_press(press), 8.0)
+        };
+        let choice = |label: &'static str, chosen: bool, press: Message| {
+            shine(button(text(label).size(14)).padding([7, 16]).style(ui::chip(chosen)).on_press(press), 18.0)
+        };
+
+        let status_line = match self.keyboard.as_ref().map(keylight::Handle::status) {
+            Some(keylight::Status::Connected { backend, device, leds }) => {
+                format!("Подключено через {backend}: {device} ({leds} светодиодов)")
+            }
+            Some(keylight::Status::PreviewOnly) => {
+                "Активен режим предпросмотра в окне Tune без вывода на клавиатуру".to_string()
+            }
+            Some(keylight::Status::Searching(target)) => {
+                format!("Поиск клавиатуры ({target})… Запустите OpenRGB с SDK-сервером или выберите другой способ ниже")
+            }
+            Some(keylight::Status::Off) | None => {
+                "Автоматически подключает совместимые клавиатуры напрямую по USB HID, через OpenRGB, Razer Synapse, SteelSeries GG или Windows Dynamic Lighting".to_string()
+            }
+        };
+
+        let (preview_colors, active_line) = match &self.keyboard {
+            Some(handle) => (handle.preview_colors(), handle.active_line()),
+            None => (Vec::new(), None),
+        };
+
+        let mut page = column![
+            column![
+                title("Подсветка клавиатуры"),
+                toggle("Включить подсветку под музыку", "Передаёт спектр звука или буквы текста трека на клавиши", prefs.enabled, with(&|p| p.enabled = !p.enabled)),
+                container(text(status_line).size(13).color(ui::c().muted)).padding([0, 8]),
+            ]
+            .spacing(8),
+            column![
+                title("Предпросмотр"),
+                keylight::preview::view(preview_colors, active_line, prefs.enabled || self.is_playing()),
+            ]
+            .spacing(10),
+        ]
+        .spacing(24);
+
+        let modes = keylight::Mode::ALL
+            .into_iter()
+            .fold(row![].spacing(8), |line, mode| {
+                line.push(choice(mode.label(), mode == prefs.mode, with(&|p| p.mode = mode)))
+            })
+            .wrap()
+            .vertical_spacing(8);
+
+        let palettes = keylight::Palette::ALL
+            .into_iter()
+            .fold(row![].spacing(8), |line, palette| {
+                line.push(choice(palette.label(), palette == prefs.palette, with(&|p| p.palette = palette)))
+            })
+            .wrap()
+            .vertical_spacing(8);
+
+        let slider_row = |label: &'static str, value_text: String, bar: iced::widget::Slider<'static, f32, Message>| {
+            row![
+                text(label).size(14).color(ui::c().text).width(120),
+                container(bar).width(Length::Fill),
+                text(value_text).size(13).color(ui::c().muted).width(54).align_x(iced::alignment::Horizontal::Right),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+        };
+
+        let bright_pct = (prefs.brightness * 100.0).round();
+        let sens_pct = (prefs.sensitivity * 100.0).round();
+        let smooth_pct = (prefs.smoothness * 100.0).round();
+        let bg_pct = (prefs.background_glow * 100.0).round();
+
+        let p_bright = prefs.clone();
+        let p_sens = prefs.clone();
+        let p_smooth = prefs.clone();
+        let p_bg = prefs.clone();
+
+        page = page
+            .push(
+                column![
+                    title("Режим"),
+                    modes,
+                    text(prefs.mode.description()).size(13).color(ui::c().muted),
+                ]
+                .spacing(10),
+            )
+            .push(column![title("Палитра"), palettes].spacing(10))
+            .push(
+                column![
+                    title("Настройка эффекта"),
+                    slider_row(
+                        "Яркость",
+                        format!("{bright_pct:.0}%"),
+                        slider(10.0..=100.0, bright_pct, move |v| {
+                            let mut next = p_bright.clone();
+                            next.brightness = (v / 100.0).clamp(0.1, 1.0);
+                            Message::KeyboardSet(next)
+                        })
+                        .step(1.0)
+                        .style(ui::eq_slider(true, 1.0)),
+                    ),
+                    slider_row(
+                        "Отклик",
+                        format!("{sens_pct:.0}%"),
+                        slider(20.0..=220.0, sens_pct, move |v| {
+                            let mut next = p_sens.clone();
+                            next.sensitivity = (v / 100.0).clamp(0.2, 2.2);
+                            Message::KeyboardSet(next)
+                        })
+                        .step(5.0)
+                        .style(ui::eq_slider(true, 1.0)),
+                    ),
+                    slider_row(
+                        "Плавность",
+                        format!("{smooth_pct:.0}%"),
+                        slider(0.0..=100.0, smooth_pct, move |v| {
+                            let mut next = p_smooth.clone();
+                            next.smoothness = (v / 100.0).clamp(0.0, 1.0);
+                            Message::KeyboardSet(next)
+                        })
+                        .step(1.0)
+                        .style(ui::eq_slider(true, 1.0)),
+                    ),
+                    slider_row(
+                        "Фоновый свет",
+                        format!("{bg_pct:.0}%"),
+                        slider(0.0..=40.0, bg_pct, move |v| {
+                            let mut next = p_bg.clone();
+                            next.background_glow = (v / 100.0).clamp(0.0, 0.4);
+                            Message::KeyboardSet(next)
+                        })
+                        .step(1.0)
+                        .style(ui::eq_slider(true, 1.0)),
+                    ),
+                ]
+                .spacing(12),
+            );
+
+        let backends = keylight::BackendKind::ALL
+            .into_iter()
+            .fold(row![].spacing(8), |line, kind| {
+                line.push(choice(kind.label(), kind == prefs.backend, with(&|p| p.backend = kind)))
+            })
+            .wrap()
+            .vertical_spacing(8);
+
+        let mut conn = column![
+            title("Подключение"),
+            backends,
+            toggle("Возвращать подсветку на паузе", "Когда трек на паузе или выключен, клавиатура вернётся к своему обычному свету", prefs.pause_restore, with(&|p| p.pause_restore = !p.pause_restore)),
+        ]
+        .spacing(10);
+
+        if matches!(prefs.backend, keylight::BackendKind::Auto | keylight::BackendKind::OpenRgb) {
+            conn = conn.push(
+                container(
+                    column![
+                        text("Адрес сервера OpenRGB").color(ui::c().text),
+                        text("В OpenRGB откройте вкладку «SDK Server» и нажмите «Start Server»").size(13).color(ui::c().muted),
+                        text_input("127.0.0.1:6742", &prefs.openrgb_addr)
+                            .on_input(Message::KeyboardOpenRgbAddr)
+                            .padding([9, 14])
+                            .size(14)
+                            .style(ui::input),
+                    ]
+                    .spacing(6),
+                )
+                .padding(8),
+            );
+        }
+
+        conn = conn.push(
+            container(
+                text("В режиме «Авто» Tune сам найдёт клавиатуру напрямую по USB HID, через OpenRGB, Razer Synapse, SteelSeries GG или Windows Dynamic Lighting. Всё кроме Windows Dynamic Lighting работает и в фоне при сворачивании в трей.")
+                    .size(13)
+                    .color(ui::c().muted),
+            )
+            .padding([0, 8]),
+        );
+
+        page.push(conn).into()
     }
 
     /// Сколько скачано и сколько места занимает, с переходом к списку и очисткой.
@@ -13530,6 +13865,7 @@ enum SettingsTab {
     Player,
     Window,
     Discord,
+    Keyboard,
     Sound,
     Recommendations,
     Downloads,
@@ -13538,7 +13874,7 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 9] = [SettingsTab::Main, SettingsTab::Player, SettingsTab::Sound, SettingsTab::Window, SettingsTab::Discord, SettingsTab::Recommendations, SettingsTab::Downloads, SettingsTab::Hotkeys, SettingsTab::Account];
+    const ALL: [SettingsTab; 10] = [SettingsTab::Main, SettingsTab::Player, SettingsTab::Sound, SettingsTab::Window, SettingsTab::Discord, SettingsTab::Keyboard, SettingsTab::Recommendations, SettingsTab::Downloads, SettingsTab::Hotkeys, SettingsTab::Account];
 
     fn label(self) -> &'static str {
         match self {
@@ -13546,6 +13882,7 @@ impl SettingsTab {
             SettingsTab::Player => "Плеер",
             SettingsTab::Window => "Окно",
             SettingsTab::Discord => "Discord",
+            SettingsTab::Keyboard => "Подсветка",
             SettingsTab::Sound => "Звук",
             SettingsTab::Recommendations => "Рекомендации",
             SettingsTab::Downloads => "Скачанное",
@@ -14492,6 +14829,14 @@ fn smoke_library(query: &str) -> Result<(), String> {
 
 fn main() -> iced::Result {
     let mut args: Vec<String> = std::env::args().collect();
+    if let [_, flag, pid_str] = args.as_slice() {
+        if flag == "--keyboard-watchdog" {
+            if let Ok(pid) = pid_str.parse::<u32>() {
+                keylight::run_watchdog(pid);
+            }
+            return Ok(());
+        }
+    }
     // Перезапуск из трея: прежняя копия ещё закрывается.
     if let Some(pid) = args.iter().find_map(|arg| arg.strip_prefix(RESTART_FLAG)?.parse().ok()) {
         wait_for_exit(pid);
@@ -14525,6 +14870,11 @@ fn main() -> iced::Result {
     if forwarded {
         return Ok(());
     }
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        keylight::restore_from_backup();
+        prev_hook(info);
+    }));
     let start_link = match args.as_slice() {
         [_, link] if api::parse_link(link).is_some() => Some(link.clone()),
         _ => None,
