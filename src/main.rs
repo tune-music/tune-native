@@ -79,6 +79,7 @@ const SPLASH_MAX: Duration = Duration::from_secs(10);
 const SPLASH_FADE: Duration = Duration::from_millis(350);
 const SPLASH_BAR: f32 = 180.0;
 const TICK: Duration = Duration::from_millis(500);
+const CROSS_TICK: Duration = Duration::from_millis(50);
 /// Как часто окно забирает пришедшее от Ynison и отправляет своё.
 const YNISON_TICK: Duration = Duration::from_millis(300);
 const COVER: f32 = 40.0;
@@ -363,12 +364,6 @@ const ARTIST_COVER: &str = "artist:";
 const VIDEO_COVER: &str = "video:";
 const PHOTO_COVER: &str = "photo:";
 /// За сколько до конца трека начать качать следующий.
-/// Переход для трека без точек Яндекса (свои, загруженные, без цензуры, подменённые):
-/// затухание за столько секунд до конца.
-const PLAIN_FADE_OUT: f32 = 6.0;
-/// Самый длинный обычный переход: точки Яндекса бывают и на 10–15 секунд, и трек тогда
-/// уходил задолго до конца. В волне-сете переходы — часть сведения, их длина не режется.
-const CROSS_MAX: f32 = 6.0;
 /// Свои треки в волне: с такой вероятностью в новую пачку встаёт один свой трек.
 const OWN_WAVE_CHANCE: u64 = 25;
 /// Список своих треков для волны перечитывается раз в полчаса.
@@ -379,8 +374,6 @@ const RESTORED_TTL: Duration = Duration::from_secs(24 * 3600);
 const RESTORED_CHUNK: usize = 200;
 /// Сколько последних треков очереди считаются «текущей волной» для оценки.
 const RECENT_WAVE: usize = 30;
-/// Короче этого переход не делается: от трека почти ничего не осталось бы.
-const PLAIN_FADE_MIN: f32 = 30.0;
 /// Выпуски и книги: шаг кнопок перемотки, как часто место уходит Яндексу, и границы,
 /// внутри которых выпуск продолжается с места, а не с начала.
 const PODCAST_STEP: f32 = 15.0;
@@ -1437,8 +1430,8 @@ struct App {
     /// Скорость подкастов и книг.
     speed: f32,
     look: Look,
-    /// Следующий запуск — переход: где затихает играющий трек.
-    cross_out: Option<(f32, f32)>,
+    /// Следующий запуск — переход: окна затухания и нарастания.
+    cross_plan: Option<crossfade::FadeWindow>,
     /// Что играет: смена раздела и новый поиск не прерывают музыку.
     queue: Vec<Track>,
     /// Сессия волны, если очередь — это волна.
@@ -1680,8 +1673,6 @@ struct App {
     resume_for: Option<String>,
     /// Куда перемотать, как только трек запустится.
     resume_seek: Option<Duration>,
-    /// Новый трек волны-сета вступил переходом: сразу после старта он перематывается сюда.
-    mix_seek: Option<f32>,
     /// Какая очередь уже на диске и когда запоминали место.
     session_key: Option<u64>,
     session_at: Option<Instant>,
@@ -1905,6 +1896,7 @@ enum Message {
     DiscordSet(discord::Prefs),
     KeyboardSet(keylight::Prefs),
     KeyboardOpenRgbAddr(String),
+    KeyboardReconnect,
     VolumeWheelToggle,
     SpeedControlToggle,
     SpeedStepSet(u8),
@@ -2442,7 +2434,7 @@ impl App {
             words_on: saved.words,
             speed: saved.speed,
             look: saved.look,
-            cross_out: None,
+            cross_plan: None,
             sound: None,
             restart: None,
             unhold: false,
@@ -2505,7 +2497,6 @@ impl App {
             resume: None,
             resume_for: None,
             resume_seek: None,
-            mix_seek: None,
             session_key: None,
             session_at: None,
             ai_less: None,
@@ -4317,12 +4308,11 @@ impl App {
                 resume = Some(Duration::from_secs_f32(place));
             }
         }
-        // В волне-сете трек начинается с начала сведения, как в оригинале: с перехода —
-        // перемоткой сразу после старта, иначе тем же путём, что продолжение с места.
-        let mix_start = self.fade_of(&track).filter(|_| self.wave_queue && is_mix(&self.wave_base) && restart.is_none() && resume.is_none()).map(|fade| fade.in_start).filter(|start| *start > 0.0);
-        self.mix_seek = mix_start.filter(|_| self.cross_out.is_some());
-        if self.cross_out.is_none() {
-            resume = resume.or(mix_start.map(Duration::from_secs_f32));
+        let plan = self.cross_plan.take().filter(|_| restart.is_none() && resume.is_none());
+        // В волне-сете обычный старт (без перехода) начинается с начала сведения, как в оригинале.
+        if plan.is_none() && self.wave_queue && is_mix(&self.wave_base) && restart.is_none() && resume.is_none() {
+            let mix_start = track.mix_fade.or(track.fade).map(|fade| fade.in_start).filter(|&start| start >= 0.08);
+            resume = mix_start.map(Duration::from_secs_f32);
         }
         // Прошлый трек закрывается, пока плеер ещё знает его место.
         if restart.is_none() {
@@ -4338,20 +4328,16 @@ impl App {
         self.retry = None;
         self.sound = None;
         // Переход: играющий трек затихает сам, новый нарастает поверх него.
-        let generation = match (self.cross_out.take(), self.fade_of(&track)) {
-            // Новый трек нарастает ровно столько, сколько затихает прежний; в волне-сете — по точкам.
-            (Some(out), Some(fade)) if restart.is_none() && resume.is_none() => {
-                let fade_in = if self.wave_queue && is_mix(&self.wave_base) { (fade.in_start, fade.in_stop) } else { (fade.in_start, fade.in_start + (out.1 - out.0)) };
-                player.crossfade(out, fade_in)
-            }
-            _ => player.stop(),
+        let (generation, start_pos) = match plan {
+            Some(plan) => (player.crossfade(plan.out, plan.fade_in), Duration::from_secs_f32(plan.fade_in.0)),
+            None => (player.stop(), resume.unwrap_or(Duration::ZERO)),
         };
         player.set_speed(self.speed_for(&track));
         self.play_id = generation;
         self.current = Some(index);
         self.active = false;
         self.starting = true;
-        self.position = resume.unwrap_or(Duration::ZERO);
+        self.position = start_pos;
         self.resume_seek = resume.filter(|place| !place.is_zero());
         self.seeking = None;
         self.error = None;
@@ -4392,37 +4378,59 @@ impl App {
         Task::batch([start, self.wave_refill(), self.words_load(index)])
     }
 
-    /// Когда затухает играющий трек: в конце его окна, не дольше `CROSS_MAX`.
-    fn cross_window(&self, fade: api::Fade) -> (f32, f32) {
-        if self.wave_queue && is_mix(&self.wave_base) {
-            return (fade.out_start, fade.out_stop);
-        }
-        (fade.out_start.max(fade.out_stop - CROSS_MAX), fade.out_stop)
+    fn cross_plan_between(&self, current: &Track, next: &Track) -> Option<crossfade::FadeWindow> {
+        let mix = self.wave_queue && is_mix(&self.wave_base);
+        crossfade::plan(
+            current.duration.as_secs_f32(),
+            current.fade.map(fade_marks),
+            current.mix_fade.map(fade_marks),
+            current.remember || current.smart_preview,
+            next.duration.as_secs_f32(),
+            next.fade.map(fade_marks),
+            next.mix_fade.map(fade_marks),
+            next.remember || next.smart_preview,
+            mix,
+        )
     }
 
-    /// Точки перехода трека: в волне-сете свои, плотнее обычных. Без точек Яндекса —
-    /// ровный переход по длительности, чтобы перетекали любые треки.
-    fn fade_of(&self, track: &Track) -> Option<api::Fade> {
-        let marked = if self.wave_queue && is_mix(&self.wave_base) { track.mix_fade.or(track.fade) } else { track.fade };
-        marked.or_else(|| plain_fade(track))
-    }
-
-    /// Пора начинать переход к следующему треку: у обоих есть точки перехода (свои или
-    /// ровные), трек играет и дошёл до начала затухания. Повтор одного трека переходом не идёт.
-    fn cross_next(&self) -> Option<usize> {
+    /// Пора начинать переход к следующему треку: оба допускают сведение, трек играет и дошёл до окна затухания.
+    fn cross_next(&self) -> Option<(usize, crossfade::FadeWindow)> {
         if !self.crossfade || (self.repeat == Repeat::One && !self.wave_queue) || self.starting || self.seeking.is_some() || self.resume_seek.is_some() {
             return None;
         }
         if self.player.as_ref().is_none_or(Player::is_paused) {
             return None;
         }
-        let (start, stop) = self.cross_window(self.fade_of(self.current_track()?)?);
+        let current = self.current_track()?;
+        let next = self.next_index().filter(|&next| Some(next) != self.current)?;
+        let next_track = self.queue.get(next)?;
+        let plan = self.cross_plan_between(current, next_track)?;
         let position = self.position.as_secs_f32();
-        if position < start || position >= stop {
+        if position < plan.out.0 || position >= plan.out.1 - 0.05 {
             return None;
         }
-        let next = self.next_index().filter(|&next| Some(next) != self.current)?;
-        self.fade_of(self.queue.get(next)?).map(|_| next)
+        Some((next, plan))
+    }
+
+    fn tick_interval(&self) -> Duration {
+        if self.crossfade
+            && self.active
+            && !(self.repeat == Repeat::One && !self.wave_queue)
+            && !self.starting
+            && self.seeking.is_none()
+            && self.resume_seek.is_none()
+            && self.player.as_ref().is_some_and(|p| !p.is_paused())
+        {
+            if let Some(plan) = self.current_track()
+                .zip(self.next_index().filter(|&n| Some(n) != self.current).and_then(|i| self.queue.get(i)))
+                .and_then(|(c, n)| self.cross_plan_between(c, n))
+            {
+                if self.position.as_secs_f32() >= plan.out.0 - 3.0 {
+                    return CROSS_TICK;
+                }
+            }
+        }
+        TICK
     }
 
     /// Как только трек заиграл, начинает качать следующий: переключение на него и переход
@@ -7268,6 +7276,11 @@ impl App {
                     handle.set_prefs(self.keyboard_prefs.clone());
                 }
             }
+            Message::KeyboardReconnect => {
+                if let Some(handle) = &self.keyboard {
+                    handle.reconnect();
+                }
+            }
             Message::WindowPrefSet(prefs) => {
                 if prefs.autostart != self.window_prefs.autostart {
                     if let Err(e) = set_autostart(prefs.autostart) {
@@ -9041,9 +9054,6 @@ impl App {
                     Ok(sound) => {
                         self.sound = Some(sound);
                         self.active = true;
-                        if let (Some(at), Some(player)) = (self.mix_seek.take(), &self.player) {
-                            let _ = player.seek(Duration::from_secs_f32(at));
-                        }
                         // У каждого трека своя громкость: выравнивание пересчитывается при смене.
                         self.apply_volume();
                         self.listen_tick = Some(Instant::now());
@@ -9141,12 +9151,12 @@ impl App {
                     if self.session_at.is_none_or(|at| at.elapsed() >= SESSION_SAVE) {
                         self.save_session();
                     }
-                    if let Some(next) = self.cross_next() {
+                    if let Some((next, plan)) = self.cross_next() {
                         if let Some(track) = self.current_track().cloned() {
                             self.feedback("trackFinished", Some(&track), Some(self.position.as_secs_f32()));
                         }
                         self.change_reason = Some("finish");
-                        self.cross_out = self.current_track().and_then(|track| self.fade_of(track)).map(|fade| self.cross_window(fade));
+                        self.cross_plan = Some(plan);
                         return Task::batch([self.play(next), dl_sync]);
                     }
                     let Some(p) = &self.player else { return dl_sync };
@@ -9294,7 +9304,7 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         let ticks = match &self.screen {
-            Screen::Main(_) if self.active => time::every(TICK).map(|_| Message::Tick),
+            Screen::Main(_) if self.active => time::every(self.tick_interval()).map(|_| Message::Tick),
             _ => Subscription::none(),
         };
         // Клипу хватает 60 кадров в секунду: окно не перерисовывается на каждый кадр монитора
@@ -11650,12 +11660,29 @@ impl App {
             Some(keylight::Status::PreviewOnly) => {
                 "Активен режим предпросмотра в окне Tune без вывода на клавиатуру".to_string()
             }
-            Some(keylight::Status::Searching(target)) => {
-                format!("Поиск клавиатуры ({target})… Запустите OpenRGB с SDK-сервером или выберите другой способ ниже")
+            Some(keylight::Status::Searching { target, detected }) => {
+                if detected.is_empty() {
+                    format!("Поиск клавиатуры ({target})…")
+                } else {
+                    let list = detected.join(", ");
+                    format!("Поиск ({target})… Найдена клавиатура: {list}. Для управления включите Windows Dynamic Lighting, фирменный софт (Logitech G HUB / Razer / SteelSeries) или SDK-сервер в OpenRGB")
+                }
             }
             Some(keylight::Status::Off) | None => {
-                "Автоматически подключает совместимые клавиатуры напрямую по USB HID, через OpenRGB, Razer Synapse, SteelSeries GG или Windows Dynamic Lighting".to_string()
+                "Автоматически подключает клавиатуры напрямую по USB HID (включая QMK/VIA), через OpenRGB, Logitech G HUB, Razer Synapse, SteelSeries GG или Windows Dynamic Lighting".to_string()
             }
+        };
+
+        let status_block: Element<'_, Message> = if prefs.enabled && prefs.backend != keylight::BackendKind::PreviewOnly {
+            row![
+                text(status_line).size(13).color(ui::c().muted).width(Length::Fill),
+                choice("Найти заново", false, Message::KeyboardReconnect),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            text(status_line).size(13).color(ui::c().muted).into()
         };
 
         let (preview_colors, active_line) = match &self.keyboard {
@@ -11667,7 +11694,7 @@ impl App {
             column![
                 title("Подсветка клавиатуры"),
                 toggle("Включить подсветку под музыку", "Передаёт спектр звука или буквы текста трека на клавиши", prefs.enabled, with(&|p| p.enabled = !p.enabled)),
-                container(text(status_line).size(13).color(ui::c().muted)).padding([0, 8]),
+                container(status_block).padding([0, 8]),
             ]
             .spacing(8),
             column![
@@ -11690,6 +11717,14 @@ impl App {
             .into_iter()
             .fold(row![].spacing(8), |line, palette| {
                 line.push(choice(palette.label(), palette == prefs.palette, with(&|p| p.palette = palette)))
+            })
+            .wrap()
+            .vertical_spacing(8);
+
+        let backdrops = keylight::Backdrop::ALL
+            .into_iter()
+            .fold(row![].spacing(8), |line, backdrop| {
+                line.push(choice(backdrop.label(), backdrop == prefs.backdrop, with(&|p| p.backdrop = backdrop)))
             })
             .wrap()
             .vertical_spacing(8);
@@ -11724,6 +11759,7 @@ impl App {
                 .spacing(10),
             )
             .push(column![title("Палитра"), palettes].spacing(10))
+            .push(column![title("Фон неактивных клавиш"), backdrops].spacing(10))
             .push(
                 column![
                     title("Настройка эффекта"),
@@ -11761,11 +11797,11 @@ impl App {
                         .style(ui::eq_slider(true, 1.0)),
                     ),
                     slider_row(
-                        "Фоновый свет",
+                        "Яркость фона",
                         format!("{bg_pct:.0}%"),
-                        slider(0.0..=40.0, bg_pct, move |v| {
+                        slider(0.0..=65.0, bg_pct, move |v| {
                             let mut next = p_bg.clone();
-                            next.background_glow = (v / 100.0).clamp(0.0, 0.4);
+                            next.background_glow = (v / 100.0).clamp(0.0, 0.65);
                             Message::KeyboardSet(next)
                         })
                         .step(1.0)
@@ -11810,7 +11846,7 @@ impl App {
 
         conn = conn.push(
             container(
-                text("В режиме «Авто» Tune сам найдёт клавиатуру напрямую по USB HID, через OpenRGB, Razer Synapse, SteelSeries GG или Windows Dynamic Lighting. Всё кроме Windows Dynamic Lighting работает и в фоне при сворачивании в трей.")
+                text("В режиме «Авто» Tune сам найдёт клавиатуру по USB HID (включая QMK / VIA), через OpenRGB, Logitech G HUB, Razer Synapse, SteelSeries GG или Windows Dynamic Lighting. При смене клавиатуры подключение обновляется автоматически; всё кроме Windows Dynamic Lighting работает и при сворачивании в трей.")
                     .size(13)
                     .color(ui::c().muted),
             )
@@ -13530,13 +13566,13 @@ fn restored_gap() -> usize {
     10 + (random_seed() % 6) as usize
 }
 
-/// Ровный переход для трека без точек Яндекса. У выпусков, глав и отрывков его нет.
-fn plain_fade(track: &Track) -> Option<api::Fade> {
-    let length = track.duration.as_secs_f32();
-    if track.remember || track.smart_preview || length < PLAIN_FADE_MIN {
-        return None;
+fn fade_marks(fade: api::Fade) -> crossfade::FadeMarks {
+    crossfade::FadeMarks {
+        in_start: fade.in_start,
+        in_stop: fade.in_stop,
+        out_start: fade.out_start,
+        out_stop: fade.out_stop,
     }
-    Some(api::Fade { in_start: 0.0, in_stop: PLAIN_FADE_OUT, out_start: length - PLAIN_FADE_OUT, out_stop: length })
 }
 
 /// Без номера страницу исполнителя придётся искать по имени.
@@ -15140,10 +15176,22 @@ mod tests {
     #[test]
     fn any_long_track_gets_a_plain_fade() {
         let song = Track { duration: Duration::from_secs(180), ..Track::default() };
-        let fade = super::plain_fade(&song).unwrap();
-        assert_eq!((fade.in_start, fade.in_stop, fade.out_start, fade.out_stop), (0.0, 6.0, 174.0, 180.0));
-        assert!(super::plain_fade(&Track { remember: true, ..song.clone() }).is_none());
-        assert!(super::plain_fade(&Track { duration: Duration::from_secs(20), ..song }).is_none());
+        let plan = super::crossfade::plan(
+            song.duration.as_secs_f32(),
+            song.fade.map(super::fade_marks),
+            song.mix_fade.map(super::fade_marks),
+            song.remember || song.smart_preview,
+            song.duration.as_secs_f32(),
+            song.fade.map(super::fade_marks),
+            song.mix_fade.map(super::fade_marks),
+            song.remember || song.smart_preview,
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.out, (176.0, 180.0));
+        assert_eq!(plan.fade_in, (0.0, 4.0));
+        assert!(super::crossfade::plan(180.0, None, None, true, 180.0, None, None, false, false).is_none());
+        assert!(super::crossfade::plan(20.0, None, None, false, 180.0, None, None, false, false).is_none());
     }
 
     #[test]

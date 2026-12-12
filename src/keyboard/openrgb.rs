@@ -20,14 +20,36 @@ const PKT_SET_CLIENT_NAME: u32 = 50;
 const PKT_DEVICE_LIST_UPDATED: u32 = 100;
 const PKT_UPDATE_LEDS: u32 = 1050;
 const PKT_SET_CUSTOM_MODE: u32 = 1100;
+const PKT_UPDATE_MODE: u32 = 1101;
 
 const MAX_PROTO: u32 = 4;
 
+#[derive(Clone, Debug)]
+struct ParsedMode {
+    name: String,
+    value: i32,
+    flags: u32,
+    speed_min: u32,
+    speed_max: u32,
+    brightness_min: u32,
+    brightness_max: u32,
+    colors_min: u32,
+    colors_max: u32,
+    speed: u32,
+    brightness: u32,
+    direction: u32,
+    color_mode: u32,
+    colors: Vec<Rgb>,
+}
+
 struct KeyboardDev {
     dev_id: u32,
+    proto: u32,
     name: String,
     points: Vec<LedPoint>,
     original_colors: Vec<Rgb>,
+    original_mode: Option<(i32, ParsedMode)>,
+    direct_mode: Option<(i32, ParsedMode)>,
     scratch: Vec<Rgb>,
     last_sent: Vec<Rgb>,
 }
@@ -78,12 +100,32 @@ impl Client {
                     let points = build_led_points(&parsed);
                     let mut orig = parsed.colors;
                     orig.resize(parsed.leds.len(), Rgb::BLACK);
-                    conn.send(dev_id, PKT_SET_CUSTOM_MODE, &[]).map_err(|e| e.to_string())?;
+
+                    let original_mode = usize::try_from(parsed.active_mode)
+                        .ok()
+                        .and_then(|idx| parsed.modes.get(idx).cloned().map(|m| (parsed.active_mode, m)));
+                    let direct_mode = parsed
+                        .modes
+                        .iter()
+                        .position(|m| m.name.eq_ignore_ascii_case("Direct"))
+                        .map(|idx| (idx as i32, parsed.modes[idx].clone()));
+
+                    if let Some((idx, ref mode)) = direct_mode {
+                        send_update_mode(&mut conn.stream, dev_id, proto, idx, mode)
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        conn.send(dev_id, PKT_SET_CUSTOM_MODE, &[])
+                            .map_err(|e| e.to_string())?;
+                    }
+
                     devices.push(KeyboardDev {
                         dev_id,
+                        proto,
                         name: parsed.name,
                         points,
                         original_colors: orig,
+                        original_mode,
+                        direct_mode,
                         scratch: vec![Rgb::BLACK; parsed.leds.len()],
                         last_sent: Vec::new(),
                     });
@@ -123,8 +165,67 @@ impl Client {
         Ok(())
     }
 
+    pub fn is_alive(&mut self) -> bool {
+        if self.stream.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let mut alive = true;
+        for _ in 0..4 {
+            let mut hdr = [0u8; 16];
+            match self.stream.read(&mut hdr) {
+                Ok(0) => {
+                    alive = false;
+                    break;
+                }
+                Ok(n) if n == 16 && hdr[0..4] == MAGIC => {
+                    let pkt_id = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                    let size = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+                    if size > 0 && size <= 16 * 1024 * 1024 {
+                        let _ = self.stream.set_nonblocking(false);
+                        let mut dump = vec![0u8; size];
+                        let ok = self.stream.read_exact(&mut dump).is_ok();
+                        let _ = self.stream.set_nonblocking(true);
+                        if !ok {
+                            alive = false;
+                            break;
+                        }
+                    }
+                    if pkt_id == PKT_DEVICE_LIST_UPDATED {
+                        alive = false;
+                        break;
+                    }
+                }
+                Ok(_) => {
+                    alive = false;
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    alive = false;
+                    break;
+                }
+            }
+        }
+        let _ = self.stream.set_nonblocking(false);
+        alive
+    }
+
+    pub fn resume(&mut self) {
+        for dev in &mut self.devices {
+            if let Some((idx, ref mode)) = dev.direct_mode {
+                let _ = send_update_mode(&mut self.stream, dev.dev_id, dev.proto, idx, mode);
+            } else {
+                let _ = send_packet(&mut self.stream, dev.dev_id, PKT_SET_CUSTOM_MODE, &[]);
+            }
+            dev.last_sent.clear();
+        }
+    }
+
     pub fn restore(&mut self) {
         for dev in &mut self.devices {
+            if let Some((idx, ref mode)) = dev.original_mode {
+                let _ = send_update_mode(&mut self.stream, dev.dev_id, dev.proto, idx, mode);
+            }
             let _ = send_update_leds(&mut self.stream, dev.dev_id, &dev.original_colors);
             dev.last_sent.clear();
         }
@@ -167,6 +268,53 @@ fn send_update_leds(stream: &mut TcpStream, dev_id: u32, colors: &[Rgb]) -> io::
         payload.push(0);
     }
     send_packet(stream, dev_id, PKT_UPDATE_LEDS, &payload)
+}
+
+fn send_update_mode(
+    stream: &mut TcpStream,
+    dev_id: u32,
+    proto: u32,
+    mode_idx: i32,
+    mode: &ParsedMode,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(96);
+    payload.extend_from_slice(&0u32.to_le_bytes()); // placeholder for data_size
+    payload.extend_from_slice(&mode_idx.to_le_bytes());
+
+    let name_bytes = mode.name.as_bytes();
+    let name_len = (name_bytes.len() + 1) as u16;
+    payload.extend_from_slice(&name_len.to_le_bytes());
+    payload.extend_from_slice(name_bytes);
+    payload.push(0);
+
+    payload.extend_from_slice(&mode.value.to_le_bytes());
+    payload.extend_from_slice(&mode.flags.to_le_bytes());
+    payload.extend_from_slice(&mode.speed_min.to_le_bytes());
+    payload.extend_from_slice(&mode.speed_max.to_le_bytes());
+    if proto >= 3 {
+        payload.extend_from_slice(&mode.brightness_min.to_le_bytes());
+        payload.extend_from_slice(&mode.brightness_max.to_le_bytes());
+    }
+    payload.extend_from_slice(&mode.colors_min.to_le_bytes());
+    payload.extend_from_slice(&mode.colors_max.to_le_bytes());
+    payload.extend_from_slice(&mode.speed.to_le_bytes());
+    if proto >= 3 {
+        payload.extend_from_slice(&mode.brightness.to_le_bytes());
+    }
+    payload.extend_from_slice(&mode.direction.to_le_bytes());
+    payload.extend_from_slice(&mode.color_mode.to_le_bytes());
+    let num_colors = mode.colors.len().min(u16::MAX as usize);
+    payload.extend_from_slice(&(num_colors as u16).to_le_bytes());
+    for c in &mode.colors[..num_colors] {
+        payload.push(c.r);
+        payload.push(c.g);
+        payload.push(c.b);
+        payload.push(0);
+    }
+
+    let data_size = payload.len() as u32;
+    payload[0..4].copy_from_slice(&data_size.to_le_bytes());
+    send_packet(stream, dev_id, PKT_UPDATE_MODE, &payload)
 }
 
 struct Conn {
@@ -213,6 +361,8 @@ struct ParsedZone {
 struct ParsedController {
     device_type: i32,
     name: String,
+    active_mode: i32,
+    modes: Vec<ParsedMode>,
     zones: Vec<ParsedZone>,
     leds: Vec<String>,
     colors: Vec<Rgb>,
@@ -273,29 +423,46 @@ fn parse_controller_data(raw: &[u8], proto: u32) -> Result<ParsedController, ()>
     let _location = r.read_string()?;
 
     let num_modes = r.read_u16()?;
-    let _active_mode = r.read_i32()?;
+    let active_mode = r.read_i32()?;
+    let mut modes = Vec::with_capacity(num_modes as usize);
     for _ in 0..num_modes {
-        let _mode_name = r.read_string()?;
-        let _mode_value = r.read_i32()?;
-        let _flags = r.read_u32()?;
-        let _speed_min = r.read_u32()?;
-        let _speed_max = r.read_u32()?;
-        if proto >= 3 {
-            let _brightness_min = r.read_u32()?;
-            let _brightness_max = r.read_u32()?;
-        }
-        let _colors_min = r.read_u32()?;
-        let _colors_max = r.read_u32()?;
-        let _speed = r.read_u32()?;
-        if proto >= 3 {
-            let _brightness = r.read_u32()?;
-        }
-        let _direction = r.read_u32()?;
-        let _color_mode = r.read_u32()?;
+        let mode_name = r.read_string()?;
+        let value = r.read_i32()?;
+        let flags = r.read_u32()?;
+        let speed_min = r.read_u32()?;
+        let speed_max = r.read_u32()?;
+        let (brightness_min, brightness_max) = if proto >= 3 {
+            (r.read_u32()?, r.read_u32()?)
+        } else {
+            (0, 0)
+        };
+        let colors_min = r.read_u32()?;
+        let colors_max = r.read_u32()?;
+        let speed = r.read_u32()?;
+        let brightness = if proto >= 3 { r.read_u32()? } else { 0 };
+        let direction = r.read_u32()?;
+        let color_mode = r.read_u32()?;
         let mode_colors = r.read_u16()?;
+        let mut mc = Vec::with_capacity(mode_colors as usize);
         for _ in 0..mode_colors {
-            let _ = r.read_rgb()?;
+            mc.push(r.read_rgb()?);
         }
+        modes.push(ParsedMode {
+            name: mode_name,
+            value,
+            flags,
+            speed_min,
+            speed_max,
+            brightness_min,
+            brightness_max,
+            colors_min,
+            colors_max,
+            speed,
+            brightness,
+            direction,
+            color_mode,
+            colors: mc,
+        });
     }
 
     let num_zones = r.read_u16()?;
@@ -351,6 +518,8 @@ fn parse_controller_data(raw: &[u8], proto: u32) -> Result<ParsedController, ()>
     Ok(ParsedController {
         device_type,
         name,
+        active_mode,
+        modes,
         zones,
         leds,
         colors,
@@ -452,22 +621,24 @@ mod tests {
                         push_str(&mut c, "1.0");
                         push_str(&mut c, "SN");
                         push_str(&mut c, "USB");
-                        c.extend_from_slice(&1u16.to_le_bytes()); // num_modes
-                        c.extend_from_slice(&0i32.to_le_bytes()); // active_mode
-                        push_str(&mut c, "Direct");
-                        c.extend_from_slice(&0i32.to_le_bytes()); // value
-                        c.extend_from_slice(&0u32.to_le_bytes()); // flags
-                        c.extend_from_slice(&0u32.to_le_bytes()); // speed_min
-                        c.extend_from_slice(&0u32.to_le_bytes()); // speed_max
-                        c.extend_from_slice(&0u32.to_le_bytes()); // b_min (v3)
-                        c.extend_from_slice(&100u32.to_le_bytes()); // b_max (v3)
-                        c.extend_from_slice(&0u32.to_le_bytes()); // c_min
-                        c.extend_from_slice(&0u32.to_le_bytes()); // c_max
-                        c.extend_from_slice(&0u32.to_le_bytes()); // speed
-                        c.extend_from_slice(&100u32.to_le_bytes()); // brightness (v3)
-                        c.extend_from_slice(&0u32.to_le_bytes()); // direction
-                        c.extend_from_slice(&0u32.to_le_bytes()); // color_mode
-                        c.extend_from_slice(&0u16.to_le_bytes()); // mode colors
+                        c.extend_from_slice(&2u16.to_le_bytes()); // num_modes
+                        c.extend_from_slice(&0i32.to_le_bytes()); // active_mode = 0 ("Static")
+                        for mode_name in ["Static", "Direct"] {
+                            push_str(&mut c, mode_name);
+                            c.extend_from_slice(&0i32.to_le_bytes()); // value
+                            c.extend_from_slice(&0u32.to_le_bytes()); // flags
+                            c.extend_from_slice(&0u32.to_le_bytes()); // speed_min
+                            c.extend_from_slice(&0u32.to_le_bytes()); // speed_max
+                            c.extend_from_slice(&0u32.to_le_bytes()); // b_min (v3)
+                            c.extend_from_slice(&100u32.to_le_bytes()); // b_max (v3)
+                            c.extend_from_slice(&0u32.to_le_bytes()); // c_min
+                            c.extend_from_slice(&0u32.to_le_bytes()); // c_max
+                            c.extend_from_slice(&0u32.to_le_bytes()); // speed
+                            c.extend_from_slice(&100u32.to_le_bytes()); // brightness (v3)
+                            c.extend_from_slice(&0u32.to_le_bytes()); // direction
+                            c.extend_from_slice(&0u32.to_le_bytes()); // color_mode
+                            c.extend_from_slice(&0u16.to_le_bytes()); // mode colors
+                        }
                         c.extend_from_slice(&1u16.to_le_bytes()); // num_zones
                         push_str(&mut c, "Keyboard");
                         c.extend_from_slice(&2i32.to_le_bytes()); // Matrix
@@ -506,6 +677,7 @@ mod tests {
         assert_eq!(name, "MockBoard");
         assert_eq!(leds, 4);
 
+        assert!(client.is_alive());
         let mut prefs = Prefs::default();
         prefs.enabled = true;
         let mut engine = Engine::new();
@@ -516,7 +688,12 @@ mod tests {
         server.join().unwrap();
 
         let pkts = received_packets.lock().unwrap();
-        assert!(pkts.iter().any(|(id, _)| *id == PKT_SET_CUSTOM_MODE));
+        let mode_updates: Vec<_> = pkts.iter().filter(|(id, _)| *id == PKT_UPDATE_MODE).collect();
+        assert_eq!(mode_updates.len(), 2);
+        // Первый PKT_UPDATE_MODE должен включить Direct (индекс 1), второй — вернуть Static (индекс 0).
+        assert_eq!(i32::from_le_bytes(mode_updates[0].1[4..8].try_into().unwrap()), 1);
+        assert_eq!(i32::from_le_bytes(mode_updates[1].1[4..8].try_into().unwrap()), 0);
+
         let updates: Vec<_> = pkts.iter().filter(|(id, _)| *id == PKT_UPDATE_LEDS).collect();
         assert_eq!(updates.len(), 2);
         // Последний UPDATE_LEDS должен вернуть исходный цвет (10, 20, 30).

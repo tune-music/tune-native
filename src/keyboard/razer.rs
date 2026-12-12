@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::keylight::effects::{Engine, LedPoint, Rgb};
+use crate::keylight::hid::has_keyboard_vendor;
 use crate::keylight::layout::{key_grid_pos, KeyId, GRID_COLS, GRID_ROWS};
 use crate::keylight::Prefs;
 
+const RAZER_VID: u16 = 0x1532;
 const INIT_URL: &str = "http://localhost:54235/razer/chromasdk";
 const TOTAL_CELLS: usize = GRID_ROWS * GRID_COLS;
 
@@ -21,7 +23,10 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn connect() -> Result<Self, String> {
+    pub fn connect(require_hid_keyboard: bool) -> Result<Self, String> {
+        if require_hid_keyboard && !has_keyboard_vendor(RAZER_VID) {
+            return Err("Клавиатура Razer не подключена".into());
+        }
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_millis(250)))
             .timeout_global(Some(Duration::from_millis(500)))
@@ -83,6 +88,10 @@ impl Client {
             last_sent: Vec::new(),
             last_heartbeat: Instant::now(),
         })
+    }
+
+    pub fn is_alive(&self) -> bool {
+        has_keyboard_vendor(RAZER_VID)
     }
 
     pub fn device_summary(&self) -> (String, usize) {

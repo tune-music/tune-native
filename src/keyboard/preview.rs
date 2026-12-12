@@ -69,20 +69,23 @@ impl canvas::Program<Message> for KeyboardPreview {
 
             let rgb = self.colors.get(i).copied().unwrap_or(Rgb::BLACK);
             let lum = (rgb.r as f32 * 0.299 + rgb.g as f32 * 0.587 + rgb.b as f32 * 0.114) / 255.0;
+            let max_ch = rgb.r.max(rgb.g).max(rgb.b) as f32 / 255.0;
+            let strength = lum.max(max_ch * 0.65);
             let led = Color::from_rgb8(rgb.r, rgb.g, rgb.b);
 
-            if lum > 0.04 {
+            if strength > 0.02 {
                 let halo = Path::rounded_rectangle(
                     Point::new(x - 1.5, y - 1.5),
                     Size::new(w + 3.0, h + 3.0),
                     5.0.into(),
                 );
-                frame.fill(&halo, Color { a: (lum * 0.22).min(0.32), ..led });
+                frame.fill(&halo, Color { a: (strength * 0.24).min(0.34), ..led });
 
+                let blend = (strength * 1.45).clamp(0.18, 0.88);
                 let cap_bg = Color {
-                    r: theme.tile.r * 0.28 + led.r * 0.72,
-                    g: theme.tile.g * 0.28 + led.g * 0.72,
-                    b: theme.tile.b * 0.28 + led.b * 0.72,
+                    r: theme.tile.r * (1.0 - blend) + led.r * blend,
+                    g: theme.tile.g * (1.0 - blend) + led.g * blend,
+                    b: theme.tile.b * (1.0 - blend) + led.b * blend,
                     a: 1.0,
                 };
                 frame.fill(&rect, cap_bg);
@@ -90,7 +93,7 @@ impl canvas::Program<Message> for KeyboardPreview {
                     &rect,
                     Stroke::default()
                         .with_width(1.1)
-                        .with_color(Color { a: (0.45 + lum * 0.55).min(1.0), ..led }),
+                        .with_color(Color { a: (0.35 + strength * 0.65).min(1.0), ..led }),
                 );
             } else {
                 frame.fill(&rect, theme.tile);

@@ -3,38 +3,14 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::mem::size_of;
 use std::path::PathBuf;
-use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::api;
-
-use windows_sys::core::GUID;
-use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
-};
-use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-    HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetHidGuid, HidD_GetPreparsedData,
-    HidD_GetProductString, HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS,
-    PHIDP_PREPARSED_DATA,
-};
-use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
-};
-use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
-
 use crate::keylight::effects::{Engine, LedPoint, Rgb};
+use crate::keylight::hid::{connected_keyboards, open_matching, HidHandle};
 use crate::keylight::layout::hid_usage_to_key;
 use crate::keylight::Prefs;
 
@@ -144,237 +120,48 @@ fn parse_defkey_response(resp: &[u8; 64], out: &mut Vec<KeyEntry>, seen: &mut Ha
     }
 }
 
-struct HidHandle {
-    handle: HANDLE,
-    in_len: usize,
-    out_len: usize,
+fn write_packet(hid: &HidHandle, pkt: &[u8; 64]) -> Result<(), String> {
+    hid.write_report(0, pkt)
 }
 
-unsafe impl Send for HidHandle {}
+fn read_packet(hid: &HidHandle, timeout_ms: u32) -> Result<[u8; 64], String> {
+    let raw = hid.read_report(timeout_ms)?;
+    let mut out = [0u8; 64];
+    let n = raw.len().min(64);
+    out[..n].copy_from_slice(&raw[..n]);
+    Ok(out)
+}
 
-impl Drop for HidHandle {
-    fn drop(&mut self) {
-        if self.handle != INVALID_HANDLE_VALUE && !self.handle.is_null() {
-            unsafe {
-                CloseHandle(self.handle);
-            }
+fn send_and_recv(hid: &HidHandle, pkt: &[u8; 64], expected_cmd: u8) -> Result<[u8; 64], String> {
+    write_packet(hid, pkt)?;
+    let expected = expected_cmd.wrapping_add(128);
+    for _ in 0..8 {
+        let resp = read_packet(hid, 250)?;
+        if resp[0] == HEAD && resp[2] == expected {
+            return Ok(resp);
         }
     }
+    Err(format!("Chilkey не ответил на команду {expected_cmd}"))
 }
 
-impl HidHandle {
-    fn write_packet(&self, pkt: &[u8; 64]) -> Result<(), String> {
-        let len = if self.out_len > 0 { self.out_len } else { 65 };
-        let mut buf = vec![0u8; len];
-        if len >= 65 {
-            buf[0] = 0; // Report ID 0
-            buf[1..65].copy_from_slice(pkt);
+fn open_chilkey_hids() -> Vec<(HidHandle, String, u16, u16)> {
+    open_matching(|info| {
+        info.usage_page == TARGET_USAGE_PAGE
+            && info.usage == TARGET_USAGE
+            && SUPPORTED_DEVICES
+                .iter()
+                .any(|&(v, p)| v == info.vid && p == info.pid)
+    })
+    .into_iter()
+    .map(|(hid, info)| {
+        let name = if info.name.is_empty() {
+            "Chilkey Slice75 HE".to_string()
         } else {
-            let n = len.min(64);
-            buf[..n].copy_from_slice(&pkt[..n]);
-        }
-
-        unsafe {
-            let event = CreateEventW(null(), 1, 0, null());
-            if event.is_null() {
-                return Err("Не удалось создать событие HID".into());
-            }
-            let mut ov: OVERLAPPED = std::mem::zeroed();
-            ov.hEvent = event;
-            let mut written = 0u32;
-            let ok = WriteFile(self.handle, buf.as_ptr(), len as u32, &mut written, &mut ov);
-            if ok == 0 {
-                let err = GetLastError();
-                if err != ERROR_IO_PENDING {
-                    CloseHandle(event);
-                    return Err(format!("Ошибка записи HID ({err})"));
-                }
-                let wait = WaitForSingleObject(event, 200);
-                if wait != WAIT_OBJECT_0 {
-                    CancelIo(self.handle);
-                    CloseHandle(event);
-                    return Err("Таймаут записи HID".into());
-                }
-                if GetOverlappedResult(self.handle, &ov, &mut written, 0) == 0 {
-                    let e2 = GetLastError();
-                    CloseHandle(event);
-                    return Err(format!("Ошибка завершения записи HID ({e2})"));
-                }
-            }
-            CloseHandle(event);
-        }
-        Ok(())
-    }
-
-    fn read_packet(&self, timeout_ms: u32) -> Result<[u8; 64], String> {
-        let len = if self.in_len > 0 { self.in_len } else { 65 };
-        let mut buf = vec![0u8; len];
-
-        unsafe {
-            let event = CreateEventW(null(), 1, 0, null());
-            if event.is_null() {
-                return Err("Не удалось создать событие чтения HID".into());
-            }
-            let mut ov: OVERLAPPED = std::mem::zeroed();
-            ov.hEvent = event;
-            let mut read = 0u32;
-            let ok = ReadFile(self.handle, buf.as_mut_ptr(), len as u32, &mut read, &mut ov);
-            if ok == 0 {
-                let err = GetLastError();
-                if err != ERROR_IO_PENDING {
-                    CloseHandle(event);
-                    return Err(format!("Ошибка чтения HID ({err})"));
-                }
-                let wait = WaitForSingleObject(event, timeout_ms);
-                if wait != WAIT_OBJECT_0 {
-                    CancelIo(self.handle);
-                    CloseHandle(event);
-                    return Err("Таймаут чтения HID".into());
-                }
-                if GetOverlappedResult(self.handle, &ov, &mut read, 0) == 0 {
-                    let e2 = GetLastError();
-                    CloseHandle(event);
-                    return Err(format!("Ошибка завершения чтения HID ({e2})"));
-                }
-            }
-            CloseHandle(event);
-        }
-
-        let mut out = [0u8; 64];
-        if buf.len() >= 65 && buf[0] == 0 {
-            out.copy_from_slice(&buf[1..65]);
-        } else {
-            let n = buf.len().min(64);
-            out[..n].copy_from_slice(&buf[..n]);
-        }
-        Ok(out)
-    }
-
-    fn send_and_recv(&self, pkt: &[u8; 64], expected_cmd: u8) -> Result<[u8; 64], String> {
-        self.write_packet(pkt)?;
-        let expected = expected_cmd.wrapping_add(128);
-        for _ in 0..8 {
-            let resp = self.read_packet(250)?;
-            if resp[0] == HEAD && resp[2] == expected {
-                return Ok(resp);
-            }
-        }
-        Err(format!("Chilkey не ответил на команду {expected_cmd}"))
-    }
-}
-
-struct DevInfoSet(HDEVINFO);
-impl Drop for DevInfoSet {
-    fn drop(&mut self) {
-        if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE as isize {
-            unsafe {
-                SetupDiDestroyDeviceInfoList(self.0);
-            }
-        }
-    }
-}
-
-fn open_chilkey_hid() -> Result<(HidHandle, String), String> {
-    unsafe {
-        let mut guid: GUID = std::mem::zeroed();
-        HidD_GetHidGuid(&mut guid);
-        let devs = DevInfoSet(SetupDiGetClassDevsW(
-            &guid,
-            null(),
-            null_mut(),
-            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-        ));
-        if devs.0 == INVALID_HANDLE_VALUE as isize || devs.0 == 0 {
-            return Err("Не удалось перечислить HID-устройства".into());
-        }
-
-        let mut iface: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
-        iface.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
-
-        let mut index = 0u32;
-        while SetupDiEnumDeviceInterfaces(devs.0, null(), &guid, index, &mut iface) != 0 {
-            index += 1;
-            let mut req_bytes = 0u32;
-            SetupDiGetDeviceInterfaceDetailW(devs.0, &iface, null_mut(), 0, &mut req_bytes, null_mut());
-            if req_bytes < size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32 {
-                continue;
-            }
-            let mut raw_buf = vec![0u8; req_bytes as usize];
-            let detail = raw_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
-            (*detail).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
-
-            if SetupDiGetDeviceInterfaceDetailW(devs.0, &iface, detail, req_bytes, null_mut(), null_mut()) == 0 {
-                continue;
-            }
-
-            let path_ptr = (*detail).DevicePath.as_ptr();
-            let handle = CreateFileW(
-                path_ptr,
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                null_mut(),
-            );
-            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-                continue;
-            }
-
-            let mut attrs: HIDD_ATTRIBUTES = std::mem::zeroed();
-            attrs.Size = size_of::<HIDD_ATTRIBUTES>() as u32;
-            let vid_pid_ok = HidD_GetAttributes(handle, &mut attrs)
-                && SUPPORTED_DEVICES
-                    .iter()
-                    .any(|&(v, p)| v == attrs.VendorID && p == attrs.ProductID);
-            if !vid_pid_ok {
-                CloseHandle(handle);
-                continue;
-            }
-
-            let mut preparsed: PHIDP_PREPARSED_DATA = 0;
-            if !HidD_GetPreparsedData(handle, &mut preparsed) || preparsed == 0 {
-                CloseHandle(handle);
-                continue;
-            }
-            let mut caps: HIDP_CAPS = std::mem::zeroed();
-            let caps_ok = HidP_GetCaps(preparsed, &mut caps) == HIDP_STATUS_SUCCESS;
-            HidD_FreePreparsedData(preparsed);
-
-            if !caps_ok || caps.UsagePage != TARGET_USAGE_PAGE || caps.Usage != TARGET_USAGE {
-                CloseHandle(handle);
-                continue;
-            }
-
-            let mut name_buf = [0u16; 128];
-            let name = if HidD_GetProductString(
-                handle,
-                name_buf.as_mut_ptr().cast(),
-                (name_buf.len() * 2) as u32,
-            ) {
-                let end = name_buf.iter().position(|&c| c == 0).unwrap_or(name_buf.len());
-                let decoded = String::from_utf16_lossy(&name_buf[..end]).trim().to_string();
-                if decoded.is_empty() {
-                    "Chilkey Slice75 HE".to_string()
-                } else {
-                    decoded
-                }
-            } else {
-                "Chilkey Slice75 HE".to_string()
-            };
-
-            return Ok((
-                HidHandle {
-                    handle,
-                    in_len: caps.InputReportByteLength as usize,
-                    out_len: caps.OutputReportByteLength as usize,
-                },
-                name,
-            ));
-        }
-    }
-
-    Err("Клавиатура Chilkey HID не найдена".into())
+            info.name
+        };
+        (hid, name, info.vid, info.pid)
+    })
+    .collect()
 }
 
 struct Backup {
@@ -448,7 +235,7 @@ fn restore_with_hid(
     std::thread::sleep(Duration::from_millis(15));
     if !orig_key_colors.is_empty() {
         for chunk in orig_key_colors.chunks(14) {
-            let _ = hid.write_packet(&pack_krgb(true, chunk));
+            let _ = write_packet(hid, &pack_krgb(true, chunk));
             std::thread::sleep(Duration::from_millis(2));
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -456,9 +243,9 @@ fn restore_with_hid(
     let mut ok = true;
     if let Some(orig) = orig_prgb {
         let pkt = pack_prgb_write(&orig);
-        if hid.send_and_recv(&pkt, CMD_PRGB).is_err() {
+        if send_and_recv(hid, &pkt, CMD_PRGB).is_err() {
             std::thread::sleep(Duration::from_millis(25));
-            ok = hid.send_and_recv(&pkt, CMD_PRGB).is_ok();
+            ok = send_and_recv(hid, &pkt, CMD_PRGB).is_ok();
         }
         std::thread::sleep(Duration::from_millis(15));
     }
@@ -470,24 +257,28 @@ pub fn restore_from_backup() -> bool {
     let Some(b) = load_backup() else {
         return false;
     };
-    let Ok((hid, _)) = open_chilkey_hid() else {
+    let hids = open_chilkey_hids();
+    if hids.is_empty() {
         return false;
-    };
+    }
     let key_colors: Vec<(u8, Rgb)> = b
         .key_colors
         .into_iter()
         .map(|(k, r, g, bl)| (k, Rgb::new(r, g, bl)))
         .collect();
-    if restore_with_hid(&hid, Some(b.prgb), &key_colors) {
-        clear_backup();
-        true
-    } else {
-        false
+    for (hid, _, _, _) in hids {
+        if restore_with_hid(&hid, Some(b.prgb), &key_colors) {
+            clear_backup();
+            return true;
+        }
     }
+    false
 }
 
 pub struct Client {
     hid: HidHandle,
+    vid: u16,
+    pid: u16,
     name: String,
     key_values: Vec<u8>,
     points: Vec<LedPoint>,
@@ -501,19 +292,30 @@ pub struct Client {
 
 impl Client {
     pub fn connect() -> Result<Self, String> {
-        let (hid, name) = open_chilkey_hid()?;
+        let candidates = open_chilkey_hids();
+        if candidates.is_empty() {
+            return Err("Клавиатура Chilkey HID не найдена".into());
+        }
 
-        // 1. Читаем физическую раскладку клавиш (6 рядов по 21 колонке).
-        let mut entries = Vec::new();
-        let mut seen = HashSet::new();
-        for (r0, r1) in [(0u8, 1u8), (2, 3), (4, 5)] {
-            if let Ok(resp) = hid.send_and_recv(&pack_defkey(r0, r1), CMD_DEFKEY) {
-                parse_defkey_response(&resp, &mut entries, &mut seen);
+        let mut picked = None;
+        for (hid, name, vid, pid) in candidates {
+            // 1. Читаем физическую раскладку клавиш (6 рядов по 21 колонке).
+            let mut entries = Vec::new();
+            let mut seen = HashSet::new();
+            for (r0, r1) in [(0u8, 1u8), (2, 3), (4, 5)] {
+                if let Ok(resp) = send_and_recv(&hid, &pack_defkey(r0, r1), CMD_DEFKEY) {
+                    parse_defkey_response(&resp, &mut entries, &mut seen);
+                }
+            }
+            if !entries.is_empty() {
+                picked = Some((hid, name, vid, pid, entries));
+                break;
             }
         }
-        if entries.is_empty() {
+
+        let Some((hid, name, vid, pid, entries)) = picked else {
             return Err("Не удалось прочитать матрицу клавиш Chilkey".into());
-        }
+        };
 
         let max_row = entries.iter().map(|e| e.row).max().unwrap_or(5).max(1) as f32;
         let max_col = entries.iter().map(|e| e.col).max().unwrap_or(15).max(1) as f32;
@@ -538,7 +340,7 @@ impl Client {
                 .collect();
             (Some(b.prgb), kc)
         } else {
-            let prgb = hid.send_and_recv(&pack_prgb_read(), CMD_PRGB).ok().map(|r| {
+            let prgb = send_and_recv(&hid, &pack_prgb_read(), CMD_PRGB).ok().map(|r| {
                 let mut arr = [0u8; 43];
                 arr.copy_from_slice(&r[4..47]);
                 arr
@@ -548,7 +350,7 @@ impl Client {
             if prgb.is_some_and(|p| p[39] == CUSTOM_LIGHT_MODE) {
                 for chunk in key_values.chunks(14) {
                     let req: Vec<(u8, Rgb)> = chunk.iter().map(|&k| (k, Rgb::BLACK)).collect();
-                    if let Ok(resp) = hid.send_and_recv(&pack_krgb(false, &req), CMD_KRGB) {
+                    if let Ok(resp) = send_and_recv(&hid, &pack_krgb(false, &req), CMD_KRGB) {
                         let a = &resp[4..];
                         for n in 0..14 {
                             let off = 1 + n * 4;
@@ -568,6 +370,8 @@ impl Client {
 
         let mut client = Self {
             hid,
+            vid,
+            pid,
             name,
             key_values,
             points,
@@ -584,6 +388,12 @@ impl Client {
         Ok(client)
     }
 
+    pub fn is_alive(&self) -> bool {
+        connected_keyboards()
+            .iter()
+            .any(|k| k.vid == self.vid && k.pid == self.pid)
+    }
+
     fn enter_custom_mode(&self) -> Result<(), String> {
         let mut p = self.orig_prgb.unwrap_or_else(|| {
             let mut def = [0u8; 43];
@@ -595,12 +405,12 @@ impl Client {
         p[37] |= 1; // LightSwitch = true
         p[38] = 4; // Максимальная аппаратная яркость (яркость регулируется программно)
         p[39] = CUSTOM_LIGHT_MODE;
-        self.hid.write_packet(&pack_prgb_write(&p))?;
+        write_packet(&self.hid, &pack_prgb_write(&p))?;
         std::thread::sleep(Duration::from_millis(15));
         // Очищаем старые цвета клавиш перед первым кадром.
         for chunk in self.key_values.chunks(14) {
             let pairs: Vec<(u8, Rgb)> = chunk.iter().map(|&kv| (kv, Rgb::BLACK)).collect();
-            self.hid.write_packet(&pack_krgb(true, &pairs))?;
+            write_packet(&self.hid, &pack_krgb(true, &pairs))?;
             std::thread::sleep(Duration::from_millis(1));
         }
         Ok(())
@@ -647,7 +457,7 @@ impl Client {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let pairs: Vec<(u8, Rgb)> = chunk.iter().map(|&(_, kv, rgb)| (kv, rgb)).collect();
-            self.hid.write_packet(&pack_krgb(true, &pairs))?;
+            write_packet(&self.hid, &pack_krgb(true, &pairs))?;
         }
 
         if self.last_sent.len() != self.scratch.len() {

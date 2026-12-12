@@ -1,4 +1,5 @@
 //! Клиент SteelSeries GG / Engine 3 GameSense API через локальный HTTP (`coreProps.json`).
+//! Использует поклавишную 22×6 карту (`rgb-per-key-zones` + `mode: "bitmap"`).
 
 use std::fs;
 use std::path::PathBuf;
@@ -7,16 +8,14 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::keylight::effects::{Engine, LedPoint, Rgb};
+use crate::keylight::hid::has_keyboard_vendor;
+use crate::keylight::layout::{key_grid_pos, KeyId, GRID_COLS, GRID_ROWS};
 use crate::keylight::Prefs;
 
+const STEELSERIES_VID: u16 = 0x1038;
 const GAME: &str = "TUNE_NATIVE";
-
-const ZONES: [(&str, &str, f32, f32); 4] = [
-    ("TUNE_F", "function-keys", 0.5, 1.0),
-    ("TUNE_NUM", "number-keys", 0.2, 0.78),
-    ("TUNE_MAIN", "main-keyboard", 0.5, 0.45),
-    ("TUNE_ARROWS", "arrows", 0.85, 0.15),
-];
+const EVENT_BITMAP: &str = "TUNE_BITMAP";
+const TOTAL_CELLS: usize = GRID_ROWS * GRID_COLS; // 22 * 6 = 132
 
 pub struct Client {
     agent: ureq::Agent,
@@ -25,6 +24,7 @@ pub struct Client {
     scratch: Vec<Rgb>,
     last_sent: Vec<Rgb>,
     last_heartbeat: Instant,
+    active: bool,
 }
 
 fn find_address() -> Option<String> {
@@ -44,7 +44,10 @@ fn find_address() -> Option<String> {
 }
 
 impl Client {
-    pub fn connect() -> Result<Self, String> {
+    pub fn connect(require_hid_keyboard: bool) -> Result<Self, String> {
+        if require_hid_keyboard && !has_keyboard_vendor(STEELSERIES_VID) {
+            return Err("Клавиатура SteelSeries не подключена".into());
+        }
         let base_url = find_address().ok_or_else(|| "SteelSeries GG не запущен".to_string())?;
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_millis(200)))
@@ -67,41 +70,61 @@ impl Client {
             return Err(format!("SteelSeries GG ответил {}", resp.status()));
         }
 
-        for &(event, zone, _, _) in &ZONES {
-            let bind = json!({
-                "game": GAME,
-                "event": event,
-                "value_optional": true,
-                "handlers": [{
-                    "device-type": "rgb-per-key-zones",
-                    "zone": zone,
-                    "mode": "context-color",
-                    "context-frame-key": "color"
-                }]
-            });
-            let _ = agent
-                .post(&format!("{base_url}/bind_game_event"))
-                .header("Content-Type", "application/json")
-                .send(bind.to_string());
+        let bind = json!({
+            "game": GAME,
+            "event": EVENT_BITMAP,
+            "value_optional": true,
+            "handlers": [{
+                "device-type": "rgb-per-key-zones",
+                "zone": "all",
+                "mode": "bitmap"
+            }]
+        });
+        let bind_resp = agent
+            .post(&format!("{base_url}/bind_game_event"))
+            .header("Content-Type", "application/json")
+            .send(bind.to_string())
+            .map_err(|e| format!("SteelSeries GG bind: {e}"))?;
+        if !bind_resp.status().is_success() {
+            return Err(format!("SteelSeries GG bind ответил {}", bind_resp.status()));
         }
 
-        let points = ZONES
-            .iter()
-            .map(|&(_, _, x, y)| LedPoint { x, y, key: None })
-            .collect();
+        let mut key_grid: [Option<KeyId>; TOTAL_CELLS] = [None; TOTAL_CELLS];
+        for key in KeyId::ALL {
+            let (r, c) = key_grid_pos(key);
+            if r < GRID_ROWS && c < GRID_COLS {
+                key_grid[r * GRID_COLS + c] = Some(key);
+            }
+        }
+
+        let mut points = Vec::with_capacity(TOTAL_CELLS);
+        for row in 0..GRID_ROWS {
+            for col in 0..GRID_COLS {
+                points.push(LedPoint {
+                    x: col as f32 / (GRID_COLS - 1) as f32,
+                    y: 1.0 - (row as f32 / (GRID_ROWS - 1) as f32),
+                    key: key_grid[row * GRID_COLS + col],
+                });
+            }
+        }
 
         Ok(Self {
             agent,
             base_url,
             points,
-            scratch: vec![Rgb::BLACK; ZONES.len()],
+            scratch: vec![Rgb::BLACK; TOTAL_CELLS],
             last_sent: Vec::new(),
             last_heartbeat: Instant::now(),
+            active: true,
         })
     }
 
+    pub fn is_alive(&self) -> bool {
+        has_keyboard_vendor(STEELSERIES_VID)
+    }
+
     pub fn device_summary(&self) -> (String, usize) {
-        ("Клавиатура SteelSeries".into(), ZONES.len())
+        ("Клавиатура SteelSeries".into(), TOTAL_CELLS)
     }
 
     pub fn apply(&mut self, engine: &Engine, prefs: &Prefs, cover: Rgb, accent: Rgb) -> Result<(), String> {
@@ -111,29 +134,28 @@ impl Client {
             return Ok(());
         }
 
-        for (i, &(event, _, _, _)) in ZONES.iter().enumerate() {
-            let rgb = self.scratch[i];
-            if self.last_sent.get(i).is_some_and(|&prev| prev == rgb) {
-                continue;
-            }
-            let payload = json!({
-                "game": GAME,
-                "event": event,
-                "data": {
-                    "frame": {
-                        "color": { "red": rgb.r, "green": rgb.g, "blue": rgb.b }
-                    }
+        let bitmap: Vec<[u8; 3]> = self
+            .scratch
+            .iter()
+            .map(|c| [c.r, c.g, c.b])
+            .collect();
+        let payload = json!({
+            "game": GAME,
+            "event": EVENT_BITMAP,
+            "data": {
+                "frame": {
+                    "bitmap": bitmap
                 }
-            });
-            let resp = self
-                .agent
-                .post(&format!("{}/game_event", self.base_url))
-                .header("Content-Type", "application/json")
-                .send(payload.to_string())
-                .map_err(|e| format!("SteelSeries GG: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("SteelSeries GG вернул {}", resp.status()));
             }
+        });
+        let resp = self
+            .agent
+            .post(&format!("{}/game_event", self.base_url))
+            .header("Content-Type", "application/json")
+            .send(payload.to_string())
+            .map_err(|e| format!("SteelSeries GG: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("SteelSeries GG вернул {}", resp.status()));
         }
 
         self.last_heartbeat = Instant::now();
@@ -163,7 +185,15 @@ impl Client {
         Ok(())
     }
 
+    pub fn resume(&mut self) {
+        self.last_sent.clear();
+        self.active = true;
+    }
+
     pub fn restore(&mut self) {
+        if !self.active {
+            return;
+        }
         let body = json!({ "game": GAME });
         let _ = self
             .agent
@@ -171,6 +201,7 @@ impl Client {
             .header("Content-Type", "application/json")
             .send(body.to_string());
         self.last_sent.clear();
+        self.active = false;
     }
 }
 

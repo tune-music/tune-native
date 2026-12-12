@@ -1,4 +1,4 @@
-//! Эффекты подсветки, палитры, адаптивная авторегулировка уровня, детектор ударов и синхронизация текста.
+//! Эффекты подсветки, палитры, контрастный фон неактивной зоны, АРУ, детектор ударов и синхронизация текста.
 
 use crate::keylight::layout::{char_to_key, KeyId};
 use crate::keylight::{LyricsSnap, Prefs};
@@ -103,6 +103,8 @@ pub enum Mode {
     Mirror,
     Zones,
     Ripples,
+    Starlight,
+    Wave,
     Heat,
     Pulse,
     LyricsLetters,
@@ -110,11 +112,13 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub const ALL: [Mode; 8] = [
+    pub const ALL: [Mode; 10] = [
         Mode::Bars,
         Mode::Mirror,
         Mode::Zones,
         Mode::Ripples,
+        Mode::Starlight,
+        Mode::Wave,
         Mode::Heat,
         Mode::Pulse,
         Mode::LyricsLetters,
@@ -127,6 +131,8 @@ impl Mode {
             Mode::Mirror => "mirror",
             Mode::Zones => "zones",
             Mode::Ripples => "ripples",
+            Mode::Starlight => "starlight",
+            Mode::Wave => "wave",
             Mode::Heat => "heat",
             Mode::Pulse => "pulse",
             Mode::LyricsLetters => "lyrics_letters",
@@ -144,6 +150,8 @@ impl Mode {
             Mode::Mirror => "От центра",
             Mode::Zones => "Зоны по частотам",
             Mode::Ripples => "Волны от ударов",
+            Mode::Starlight => "Искры ритма",
+            Mode::Wave => "Спектр-волна",
             Mode::Heat => "Тепловая карта",
             Mode::Pulse => "Пульс баса",
             Mode::LyricsLetters => "Текст по буквам",
@@ -157,6 +165,8 @@ impl Mode {
             Mode::Mirror => "Симметричный эквалайзер от середины клавиатуры к краям",
             Mode::Zones => "Басы пульсируют слева, вокал и середина — по центру, верха — справа и в верхнем ряду",
             Mode::Ripples => "На каждом ударе баса или акценте по клавишам расходятся световые кольца из точки частоты",
+            Mode::Starlight => "Яркие разноцветные вспышки-искры на клавишах в такт битам и высоким частотам",
+            Mode::Wave => "Плавная световая волна поперёк клавиатуры, меняющая высоту и цвет под музыку",
             Mode::Heat => "Мягкое свечение всей клавиатуры, переливающееся по спектру трека",
             Mode::Pulse => "Вся клавиатура дышит в такт басу и громкости — подходит и для однозонной подсветки",
             Mode::LyricsLetters => "Подсвечивает буквы звучащей строки со шлейфом (кириллица и латиница). Без текста включает эквалайзер",
@@ -173,6 +183,9 @@ impl Mode {
 pub enum Palette {
     Cover,
     Spectrum,
+    Cyber,
+    Aurora,
+    Sunset,
     Meter,
     Fire,
     Ocean,
@@ -180,9 +193,12 @@ pub enum Palette {
 }
 
 impl Palette {
-    pub const ALL: [Palette; 6] = [
+    pub const ALL: [Palette; 9] = [
         Palette::Cover,
         Palette::Spectrum,
+        Palette::Cyber,
+        Palette::Aurora,
+        Palette::Sunset,
         Palette::Meter,
         Palette::Fire,
         Palette::Ocean,
@@ -193,6 +209,9 @@ impl Palette {
         match self {
             Palette::Cover => "cover",
             Palette::Spectrum => "spectrum",
+            Palette::Cyber => "cyber",
+            Palette::Aurora => "aurora",
+            Palette::Sunset => "sunset",
             Palette::Meter => "meter",
             Palette::Fire => "fire",
             Palette::Ocean => "ocean",
@@ -208,10 +227,56 @@ impl Palette {
         match self {
             Palette::Cover => "Цвет обложки",
             Palette::Spectrum => "Радуга частот",
+            Palette::Cyber => "Киберпанк",
+            Palette::Aurora => "Северное сияние",
+            Palette::Sunset => "Закат",
             Palette::Meter => "Индикатор",
             Palette::Fire => "Огонь",
             Palette::Ocean => "Океан",
             Palette::Accent => "Акцент Tune",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backdrop {
+    Contrast,
+    Aurora,
+    Rainbow,
+    Tone,
+    Dark,
+}
+
+impl Backdrop {
+    pub const ALL: [Backdrop; 5] = [
+        Backdrop::Contrast,
+        Backdrop::Aurora,
+        Backdrop::Rainbow,
+        Backdrop::Tone,
+        Backdrop::Dark,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Backdrop::Contrast => "contrast",
+            Backdrop::Aurora => "aurora",
+            Backdrop::Rainbow => "rainbow",
+            Backdrop::Tone => "tone",
+            Backdrop::Dark => "dark",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Self {
+        Self::ALL.into_iter().find(|b| b.code() == code).unwrap_or(Backdrop::Contrast)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Backdrop::Contrast => "Контрастный",
+            Backdrop::Aurora => "Перелив",
+            Backdrop::Rainbow => "Радуга",
+            Backdrop::Tone => "В тон",
+            Backdrop::Dark => "Выключен",
         }
     }
 }
@@ -233,7 +298,18 @@ struct Ripple {
     hue_pos: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Star {
+    cx: f32,
+    cy: f32,
+    age: f32,
+    life: f32,
+    strength: f32,
+    hue_pos: f32,
+}
+
 const MAX_RIPPLES: usize = 8;
+const MAX_STARS: usize = 24;
 
 pub struct Engine {
     smooth: [f32; SPECTRUM_BANDS],
@@ -248,8 +324,11 @@ pub struct Engine {
     bass_cooldown: f32,
     mid_cooldown: f32,
     high_cooldown: f32,
+    star_cooldown: f32,
     pulse_wave: f32,
     ripples: Vec<Ripple>,
+    stars: Vec<Star>,
+    rng_state: u32,
     key_glow: [f32; KeyId::COUNT],
     active_line: Option<String>,
     has_active_lyrics: bool,
@@ -278,8 +357,11 @@ impl Engine {
             bass_cooldown: 0.0,
             mid_cooldown: 0.0,
             high_cooldown: 0.0,
+            star_cooldown: 0.0,
             pulse_wave: 0.0,
             ripples: Vec::with_capacity(MAX_RIPPLES),
+            stars: Vec::with_capacity(MAX_STARS),
+            rng_state: 0x6D2B_79F5,
             key_glow: [0.0; KeyId::COUNT],
             active_line: None,
             has_active_lyrics: false,
@@ -290,6 +372,15 @@ impl Engine {
 
     pub fn active_line(&self) -> Option<&str> {
         self.active_line.as_deref()
+    }
+
+    fn next_rand(&mut self) -> f32 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng_state = x;
+        (x >> 8) as f32 / ((1u32 << 24) as f32)
     }
 
     pub fn step(
@@ -351,7 +442,7 @@ impl Engine {
             }
         }
 
-        // Трёхполосный детектор атак для волн и пульса.
+        // Трёхполосный детектор атак для волн, пульса и искр.
         let bass = (self.smooth[0] + self.smooth[1] + self.smooth[2] + self.smooth[3]) * 0.25;
         let mid = (self.smooth[5] + self.smooth[6] + self.smooth[7] + self.smooth[8]) * 0.25;
         let high = (self.smooth[11] + self.smooth[12] + self.smooth[13] + self.smooth[14]) * 0.25;
@@ -366,6 +457,7 @@ impl Engine {
         self.bass_cooldown = (self.bass_cooldown - dt).max(0.0);
         self.mid_cooldown = (self.mid_cooldown - dt).max(0.0);
         self.high_cooldown = (self.high_cooldown - dt).max(0.0);
+        self.star_cooldown = (self.star_cooldown - dt).max(0.0);
         self.pulse_wave = (self.pulse_wave * (-dt * 6.5).exp()).max(0.0);
 
         if playing {
@@ -381,6 +473,9 @@ impl Engine {
                 });
                 self.pulse_wave = 1.0;
                 self.bass_cooldown = 0.17;
+                for _ in 0..2 {
+                    self.spawn_star(0.05..0.42, (self.bass_fast * 1.15).clamp(0.65, 1.0));
+                }
             }
             if self.mid_cooldown <= 0.0 && (self.mid_fast - self.mid_slow) > 0.095 && self.mid_fast > 0.20 {
                 let cx = 0.44 + ((self.time * 2.1).sin() * 0.5 + 0.5) * 0.14;
@@ -393,6 +488,7 @@ impl Engine {
                     hue_pos: 0.45,
                 });
                 self.mid_cooldown = 0.19;
+                self.spawn_star(0.32..0.70, (self.mid_fast * 1.1).clamp(0.55, 1.0));
             }
             if self.high_cooldown <= 0.0 && (self.high_fast - self.high_slow) > 0.09 && self.high_fast > 0.18 {
                 let cx = 0.68 + ((self.time * 2.9).sin() * 0.5 + 0.5) * 0.22;
@@ -405,6 +501,15 @@ impl Engine {
                     hue_pos: 0.85,
                 });
                 self.high_cooldown = 0.18;
+                for _ in 0..2 {
+                    self.spawn_star(0.58..0.96, (self.high_fast * 1.15).clamp(0.55, 1.0));
+                }
+            }
+
+            let energy = (bass * 0.45 + mid * 0.35 + high * 0.35).clamp(0.0, 1.0);
+            if self.star_cooldown <= 0.0 && energy > 0.14 {
+                self.spawn_star(0.04..0.96, (0.45 + energy * 0.65).clamp(0.45, 1.0));
+                self.star_cooldown = (0.14 - energy * 0.08).clamp(0.05, 0.14);
             }
         }
 
@@ -413,6 +518,11 @@ impl Engine {
             r.strength *= (-dt * 1.65).exp();
         }
         self.ripples.retain(|r| r.strength > 0.03 && r.radius < 1.6);
+
+        for s in &mut self.stars {
+            s.age += dt;
+        }
+        self.stars.retain(|s| s.age < s.life);
 
         // Затухание шлейфа клавиш для режимов текста.
         let glow_decay = (-dt * 3.8).exp();
@@ -437,6 +547,27 @@ impl Engine {
             self.ripples.remove(0);
         }
         self.ripples.push(ripple);
+    }
+
+    fn spawn_star(&mut self, x_range: std::ops::Range<f32>, strength: f32) {
+        if self.stars.len() >= MAX_STARS {
+            self.stars.remove(0);
+        }
+        let rx = self.next_rand();
+        let ry = self.next_rand();
+        let rl = self.next_rand();
+        let rh = self.next_rand();
+        let cx = x_range.start + rx * (x_range.end - x_range.start);
+        let cy = 0.06 + ry * 0.88;
+        let life = 0.36 + rl * 0.34;
+        self.stars.push(Star {
+            cx,
+            cy,
+            age: 0.0,
+            life,
+            strength,
+            hue_pos: rh,
+        });
     }
 
     fn step_lyrics(&mut self, lyrics: &LyricsSnap, pos: f32, mode: Mode) {
@@ -523,7 +654,7 @@ impl Engine {
             return;
         }
         let mode = self.effective_mode(prefs.mode);
-        let bg_floor = prefs.background_glow.clamp(0.0, 0.5);
+        let bg_floor = prefs.background_glow.clamp(0.0, 0.65);
         let master = prefs.brightness.clamp(0.05, 1.0);
         let vivid_cover = vivid_cover_color(cover);
 
@@ -596,6 +727,42 @@ impl Engine {
                     }
                     (sum.min(1.0), (hue_acc, sum.min(1.0)), best * 0.5)
                 }
+                Mode::Starlight => {
+                    let mut sum = 0.0f32;
+                    let mut best = 0.0f32;
+                    let mut hue_acc = x;
+                    for s in &self.stars {
+                        let dx = x - s.cx;
+                        let dy = (y - s.cy) * 0.65;
+                        let dist2 = dx * dx + dy * dy;
+                        let env = ((s.age / s.life) * std::f32::consts::PI).sin().max(0.0);
+                        let spot = (-dist2 / 0.016).exp();
+                        let contrib = spot * env * s.strength;
+                        sum += contrib;
+                        if contrib > best {
+                            best = contrib;
+                            hue_acc = s.hue_pos;
+                        }
+                    }
+                    let amp = sum.min(1.0);
+                    (amp, (hue_acc, amp), (best * 0.7).min(1.0))
+                }
+                Mode::Wave => {
+                    let band_f = x * (SPECTRUM_BANDS - 1) as f32;
+                    let level = sample_band(&self.smooth, band_f);
+                    let sway = (x * 6.5 - self.time * 2.8).sin() * (0.14 + 0.26 * bass_level);
+                    let wave_y = (0.18 + level * 0.72 + sway * 0.45).clamp(0.05, 0.96);
+                    let dist = (y - wave_y).abs();
+                    let ribbon = (1.0 - dist / 0.26).clamp(0.0, 1.0);
+                    let fill_below = if y < wave_y {
+                        0.45 * (1.0 - (wave_y - y) * 0.85).clamp(0.0, 1.0) * (0.35 + 0.65 * level)
+                    } else {
+                        0.0
+                    };
+                    let val = ribbon.max(fill_below).min(1.0);
+                    let crest = if dist < 0.09 { (1.0 - dist / 0.09) * 0.75 } else { 0.0 };
+                    (val, ((x + self.time * 0.08).rem_euclid(1.0), val), crest)
+                }
                 Mode::Heat => {
                     let band_f = x * (SPECTRUM_BANDS - 1) as f32;
                     let local = sample_band(&self.smooth, band_f);
@@ -609,27 +776,37 @@ impl Engine {
                     let rad = (dx * dx + dy * dy).sqrt();
                     let wave_front = ((1.0 - rad * 1.15).clamp(0.0, 1.0)) * self.pulse_wave * 0.45;
                     let overall = (bass_level * 0.65 + mid_level * 0.25 + high_level * 0.10 + wave_front).min(1.0);
-                    (overall, (x, overall), if self.pulse_wave > 0.5 { (self.pulse_wave - 0.5) * 0.8 } else { 0.0 })
+                    let hue_x = (x + self.pulse_wave * 0.18 + self.time * 0.05).rem_euclid(1.0);
+                    (overall, (hue_x, overall), if self.pulse_wave > 0.5 { (self.pulse_wave - 0.5) * 0.8 } else { 0.0 })
                 }
                 Mode::LyricsLetters | Mode::LyricsWords => {
                     let glow = pt.key.map_or(0.0, |k| self.key_glow[k.index()]);
-                    (glow, (x, glow), if glow > 0.85 { (glow - 0.85) * 3.0 } else { 0.0 })
+                    let hue_x = (x + (1.0 - glow) * 0.14).rem_euclid(1.0);
+                    (glow, (hue_x, glow), if glow > 0.85 { (glow - 0.85) * 3.0 } else { 0.0 })
                 }
             };
 
             intensity = (intensity * self.activity).clamp(0.0, 1.0);
-            let base_color = palette_color(prefs.palette, color_pos.0, color_pos.1, vivid_cover, accent);
-            let bg_pulse = if mode.uses_lyrics() {
-                bg_floor * (0.25 + 0.45 * bass_level) * self.activity
-            } else {
-                bg_floor * (0.3 + 0.7 * self.activity)
-            };
-            let bg_color = base_color.scale(bg_pulse);
-            let active_color = base_color
-                .scale(intensity)
-                .add_clamped(Rgb::new(255, 255, 255).scale(peak_boost * 0.35 * self.activity));
+            let base_color = palette_color(prefs.palette, color_pos.0, color_pos.1, self.time, vivid_cover, accent);
 
-            let mixed = bg_color.lerp(active_color, intensity);
+            let bg_color = if prefs.backdrop == Backdrop::Dark || bg_floor <= 0.001 {
+                Rgb::BLACK
+            } else {
+                let wave = 0.78 + 0.22 * (x * 3.2 - self.time * 1.4 + y * 1.8).sin();
+                let breath = (wave + bass_level * 0.25).clamp(0.45, 1.25);
+                let bg_scale = (bg_floor * breath * (0.35 + 0.65 * self.activity)).clamp(0.0, 0.85);
+                backdrop_color(prefs.backdrop, prefs.palette, x, y, self.time, vivid_cover, accent)
+                    .scale(bg_scale)
+            };
+
+            let fg_color = base_color
+                .add_clamped(Rgb::new(255, 255, 255).scale(peak_boost * 0.45 * self.activity));
+
+            let mixed = if bg_color == Rgb::BLACK {
+                fg_color.scale(intensity)
+            } else {
+                bg_color.lerp(fg_color, intensity.powf(0.85))
+            };
             *dst = mixed.scale(master);
         }
     }
@@ -657,13 +834,49 @@ fn vivid_cover_color(cover: Rgb) -> Rgb {
     }
 }
 
-fn palette_color(palette: Palette, x: f32, y: f32, vivid_cover: Rgb, accent: Rgb) -> Rgb {
+fn analogous_gradient(seed: Rgb, x: f32, y: f32, time: f32) -> Rgb {
+    let (h, s, _) = seed.to_hsv();
+    if s < 0.22 {
+        // Для монохромных обложек — тёплое золото в жемчужно-голубой перелив.
+        let c1 = Rgb::new(255, 215, 145);
+        let c2 = Rgb::new(150, 200, 255);
+        return c1.lerp(c2, (x * 0.65 + y * 0.35).clamp(0.0, 1.0));
+    }
+    let drift = 0.03 * (time * 0.6).sin();
+    let shift = -0.09 + 0.18 * (x * 0.7 + y * 0.3) + drift;
+    let base = Rgb::from_hsv((h + shift).rem_euclid(1.0), s.max(0.78), 1.0);
+    let hi = Rgb::from_hsv((h + shift + 0.04).rem_euclid(1.0), (s * 0.55).max(0.32), 1.0);
+    base.lerp(hi, (y - 0.65).max(0.0) / 0.35 * 0.55)
+}
+
+fn palette_color(palette: Palette, x: f32, y: f32, time: f32, vivid_cover: Rgb, accent: Rgb) -> Rgb {
     match palette {
-        Palette::Cover => {
-            let bright = vivid_cover.lerp(Rgb::new(255, 255, 255), 0.28);
-            vivid_cover.lerp(bright, (y * 0.6 + x * 0.4).clamp(0.0, 1.0))
+        Palette::Cover => analogous_gradient(vivid_cover, x, y, time),
+        Palette::Spectrum => Rgb::from_hsv((0.76 - x * 0.76 + time * 0.03).rem_euclid(1.0), 0.94, 1.0),
+        Palette::Cyber => {
+            let t = (x * 0.75 + y * 0.25 + 0.08 * (time * 0.9).sin()).clamp(0.0, 1.0);
+            if t < 0.5 {
+                Rgb::new(236, 40, 220).lerp(Rgb::new(139, 92, 246), t / 0.5)
+            } else {
+                Rgb::new(139, 92, 246).lerp(Rgb::new(34, 211, 238), (t - 0.5) / 0.5)
+            }
         }
-        Palette::Spectrum => Rgb::from_hsv((0.72 - x * 0.72).rem_euclid(1.0), 0.94, 1.0),
+        Palette::Aurora => {
+            let flow = (x * 0.7 + y * 0.3 + 0.12 * (time * 0.7 - x * 2.0).sin()).clamp(0.0, 1.0);
+            if flow < 0.5 {
+                Rgb::new(16, 220, 145).lerp(Rgb::new(20, 184, 220), flow / 0.5)
+            } else {
+                Rgb::new(20, 184, 220).lerp(Rgb::new(168, 85, 247), (flow - 0.5) / 0.5)
+            }
+        }
+        Palette::Sunset => {
+            let t = (x * 0.5 + y * 0.5).clamp(0.0, 1.0);
+            if t < 0.5 {
+                Rgb::new(244, 63, 94).lerp(Rgb::new(251, 146, 60), t / 0.5)
+            } else {
+                Rgb::new(251, 146, 60).lerp(Rgb::new(253, 224, 71), (t - 0.5) / 0.5)
+            }
+        }
         Palette::Meter => {
             if y < 0.55 {
                 Rgb::new(34, 211, 102).lerp(Rgb::new(250, 204, 21), y / 0.55)
@@ -681,7 +894,62 @@ fn palette_color(palette: Palette, x: f32, y: f32, vivid_cover: Rgb, accent: Rgb
         Palette::Ocean => Rgb::new(29, 78, 216)
             .lerp(Rgb::new(56, 189, 248), x * 0.6 + y * 0.4)
             .lerp(Rgb::new(224, 242, 254), (y - 0.65).max(0.0) / 0.35),
-        Palette::Accent => accent.lerp(Rgb::new(255, 255, 255), (y * 0.35).clamp(0.0, 0.4)),
+        Palette::Accent => analogous_gradient(accent, x, y, time),
+    }
+}
+
+fn backdrop_color(
+    backdrop: Backdrop,
+    palette: Palette,
+    x: f32,
+    y: f32,
+    time: f32,
+    vivid_cover: Rgb,
+    accent: Rgb,
+) -> Rgb {
+    match backdrop {
+        Backdrop::Dark => Rgb::BLACK,
+        Backdrop::Contrast => match palette {
+            Palette::Fire | Palette::Meter | Palette::Sunset => {
+                Rgb::new(35, 95, 245).lerp(Rgb::new(115, 85, 245), (x * 0.65 + y * 0.35).clamp(0.0, 1.0))
+            }
+            Palette::Ocean => {
+                Rgb::new(245, 95, 55).lerp(Rgb::new(251, 165, 60), (x * 0.6 + y * 0.4).clamp(0.0, 1.0))
+            }
+            Palette::Cyber => {
+                Rgb::new(245, 170, 35).lerp(Rgb::new(55, 225, 165), (x * 0.5 + y * 0.5).clamp(0.0, 1.0))
+            }
+            Palette::Aurora => {
+                Rgb::new(225, 55, 155).lerp(Rgb::new(250, 125, 65), (x * 0.6 + y * 0.4).clamp(0.0, 1.0))
+            }
+            Palette::Spectrum => {
+                Rgb::from_hsv((0.26 - x * 0.76 + time * 0.03).rem_euclid(1.0), 0.88, 1.0)
+            }
+            Palette::Cover => {
+                let (h, _, _) = vivid_cover.to_hsv();
+                let comp = (h + 0.48 + 0.12 * (x - 0.5) + 0.03 * (time * 0.5).sin()).rem_euclid(1.0);
+                Rgb::from_hsv(comp, 0.90, 1.0)
+            }
+            Palette::Accent => {
+                let (h, _, _) = accent.to_hsv();
+                let comp = (h + 0.48 + 0.12 * (x - 0.5) + 0.03 * (time * 0.5).sin()).rem_euclid(1.0);
+                Rgb::from_hsv(comp, 0.90, 1.0)
+            }
+        },
+        Backdrop::Aurora => {
+            let phase = (0.5 + 0.5 * (x * 3.1 - time * 0.55 + y * 1.4).sin()).clamp(0.0, 1.0);
+            if phase < 0.5 {
+                Rgb::new(45, 110, 245).lerp(Rgb::new(20, 210, 175), phase / 0.5)
+            } else {
+                Rgb::new(20, 210, 175).lerp(Rgb::new(190, 75, 245), (phase - 0.5) / 0.5)
+            }
+        }
+        Backdrop::Rainbow => Rgb::from_hsv((x * 0.85 + y * 0.15 - time * 0.05).rem_euclid(1.0), 0.90, 1.0),
+        Backdrop::Tone => {
+            let base = palette_color(palette, x, y, time, vivid_cover, accent);
+            let (h, s, v) = base.to_hsv();
+            Rgb::from_hsv((h + 0.10).rem_euclid(1.0), s.max(0.75), v)
+        }
     }
 }
 
@@ -742,6 +1010,43 @@ mod tests {
         let mut out = vec![Rgb::new(1, 1, 1); 3];
         engine.render(&pts, &mut out, &prefs, Rgb::new(100, 200, 255), Rgb::new(255, 200, 0));
         assert_eq!(out, vec![Rgb::BLACK, Rgb::BLACK, Rgb::BLACK]);
+    }
+
+    #[test]
+    fn contrast_backdrop_lights_inactive_area_with_distinct_color() {
+        let mut prefs = Prefs::default();
+        prefs.enabled = true;
+        prefs.mode = Mode::Bars;
+        prefs.palette = Palette::Fire;
+        prefs.backdrop = Backdrop::Contrast;
+        prefs.background_glow = 0.30;
+
+        let mut engine = Engine::new();
+        let spec = [0.0; SPECTRUM_BANDS];
+        engine.step(0.05, &spec, 1.0, true, &prefs, None, 0.0);
+
+        let pts = vec![LedPoint { x: 0.5, y: 1.0, key: None }];
+        let mut out = vec![Rgb::BLACK; 1];
+        engine.render(&pts, &mut out, &prefs, Rgb::new(255, 80, 20), Rgb::new(255, 200, 0));
+        // Для палитры «Огонь» контрастный фон должен светиться холодным сине-фиолетовым оттенком.
+        assert!(out[0].b > out[0].r && out[0].b > 20, "expected blue contrast backdrop, got {:?}", out[0]);
+
+        prefs.backdrop = Backdrop::Dark;
+        engine.render(&pts, &mut out, &prefs, Rgb::new(255, 80, 20), Rgb::new(255, 200, 0));
+        assert_eq!(out[0], Rgb::BLACK);
+    }
+
+    #[test]
+    fn starlight_spawns_stars_on_energetic_spectrum() {
+        let mut prefs = Prefs::default();
+        prefs.enabled = true;
+        prefs.mode = Mode::Starlight;
+        let mut engine = Engine::new();
+        let punch = [0.6; SPECTRUM_BANDS];
+        for i in 0..8 {
+            engine.step(0.04, &punch, 1.0, true, &prefs, None, i as f32 * 0.04);
+        }
+        assert!(!engine.stars.is_empty(), "expected Starlight to spawn stars");
     }
 
     #[test]

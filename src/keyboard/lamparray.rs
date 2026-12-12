@@ -12,11 +12,12 @@ use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::UI::Color;
 
 use crate::keylight::effects::{Engine, LedPoint, Rgb};
-use crate::keylight::layout::{key_to_virtual_key, KeyId};
+use crate::keylight::layout::{key_grid_pos, key_to_virtual_key, KeyId, GRID_COLS, GRID_ROWS};
 use crate::keylight::Prefs;
 
 struct LampDevice {
-    lamp_array: LampArray,
+    id: HSTRING,
+    lamp_array: Option<LampArray>,
     name: String,
     points: Vec<LedPoint>,
     indices: Vec<i32>,
@@ -56,8 +57,17 @@ impl Client {
             let Ok(op) = LampArray::FromIdAsync(&id) else { continue };
             let Ok(lamp_array) = op.join() else { continue };
 
-            let Ok(kind) = lamp_array.LampArrayKind() else { continue };
-            if kind != LampArrayKind::Keyboard {
+            let kind = lamp_array.LampArrayKind().ok();
+            let supports_vk = lamp_array.SupportsVirtualKeys().unwrap_or(false);
+            let is_keyboard = match kind {
+                Some(LampArrayKind::Keyboard) => true,
+                Some(LampArrayKind::Peripheral) | Some(LampArrayKind::Undefined) | None => supports_vk,
+                _ => false,
+            };
+            if !is_keyboard {
+                continue;
+            }
+            if lamp_array.IsEnabled() == Ok(false) || lamp_array.IsAvailable() == Ok(false) {
                 continue;
             }
             let lamp_count = lamp_array.LampCount().unwrap_or(0);
@@ -67,7 +77,6 @@ impl Client {
 
             let name = info.Name().map(|n| n.to_string()).unwrap_or_else(|_| "Клавиатура Windows".into());
             let bbox = lamp_array.BoundingBox().ok();
-            let supports_vk = lamp_array.SupportsVirtualKeys().unwrap_or(false);
 
             let mut key_by_index: Vec<Option<KeyId>> = vec![None; lamp_count as usize];
             if supports_vk {
@@ -90,11 +99,25 @@ impl Client {
 
             // Определяем, какая ось (Z или Y) отвечает за глубину клавиатуры (ряды).
             let use_z = bbox.is_some_and(|b| b.Z >= b.Y);
-            let max_x = bbox.map_or(1.0, |b| b.X.max(0.001));
-            let max_depth = bbox.map_or(1.0, |b| if use_z { b.Z } else { b.Y }.max(0.001));
+            let raw_max_x = bbox.map_or(0.0, |b| b.X);
+            let raw_max_depth = bbox.map_or(0.0, |b| if use_z { b.Z } else { b.Y });
+            let degenerate_bbox = raw_max_x < 0.001 && raw_max_depth < 0.001;
+            let max_x = raw_max_x.max(0.001);
+            let max_depth = raw_max_depth.max(0.001);
 
             for idx in 0..lamp_count {
-                let (x, y) = if let Ok(lamp_info) = lamp_array.GetLampInfo(idx) {
+                let key = key_by_index[idx as usize];
+                let (x, y) = if degenerate_bbox {
+                    if let Some(k) = key {
+                        let (r, c) = key_grid_pos(k);
+                        (
+                            c as f32 / (GRID_COLS - 1) as f32,
+                            1.0 - (r as f32 / (GRID_ROWS - 1) as f32),
+                        )
+                    } else {
+                        (idx as f32 / (lamp_count - 1).max(1) as f32, 0.5)
+                    }
+                } else if let Ok(lamp_info) = lamp_array.GetLampInfo(idx) {
                     if let Ok(pos) = lamp_info.Position() {
                         let nx = (pos.X / max_x).clamp(0.0, 1.0);
                         let depth = if use_z { pos.Z } else { pos.Y };
@@ -107,16 +130,13 @@ impl Client {
                 } else {
                     (idx as f32 / (lamp_count - 1).max(1) as f32, 0.5)
                 };
-                points.push(LedPoint {
-                    x,
-                    y,
-                    key: key_by_index[idx as usize],
-                });
+                points.push(LedPoint { x, y, key });
                 indices.push(idx);
             }
 
             devices.push(LampDevice {
-                lamp_array,
+                id,
+                lamp_array: Some(lamp_array),
                 name,
                 points,
                 indices,
@@ -133,14 +153,55 @@ impl Client {
         Ok(Self { devices })
     }
 
+    pub fn is_alive(&self) -> bool {
+        if self.devices.is_empty() {
+            return false;
+        }
+        for dev in &self.devices {
+            if let Some(lamp) = &dev.lamp_array {
+                if lamp.IsAvailable() == Ok(true) {
+                    return true;
+                }
+                return false;
+            }
+            init_winrt();
+            if let Ok(op) = LampArray::FromIdAsync(&dev.id) {
+                if let Ok(lamp) = op.join() {
+                    if lamp.IsAvailable() == Ok(true) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        false
+    }
+
     pub fn device_summary(&self) -> (String, usize) {
-        let name = self.devices.first().map_or_else(String::new, |d| d.name.clone());
+        let mut names = Vec::new();
+        for d in &self.devices {
+            if !d.name.is_empty() && !names.contains(&d.name) {
+                names.push(d.name.clone());
+            }
+        }
+        let name = names.join(", ");
         let leds = self.devices.iter().map(|d| d.points.len()).sum();
         (name, leds)
     }
 
     pub fn apply(&mut self, engine: &Engine, prefs: &Prefs, cover: Rgb, accent: Rgb) -> Result<(), String> {
         for dev in &mut self.devices {
+            if dev.lamp_array.is_none() {
+                init_winrt();
+                let op = LampArray::FromIdAsync(&dev.id).map_err(|e| format!("LampArray: {e}"))?;
+                let lamp = op.join().map_err(|e| format!("LampArray: {e}"))?;
+                dev.lamp_array = Some(lamp);
+            }
+            let Some(lamp) = &dev.lamp_array else { continue };
+            if !lamp.IsAvailable().unwrap_or(false) {
+                return Err("Клавиатура Windows Dynamic Lighting отключена".into());
+            }
+
             engine.render(&dev.points, &mut dev.scratch, prefs, cover, accent);
             if dev.scratch == dev.last_sent {
                 continue;
@@ -153,8 +214,7 @@ impl Client {
                     B: src.b,
                 };
             }
-            dev.lamp_array
-                .SetColorsForIndices(&dev.colors_buf, &dev.indices)
+            lamp.SetColorsForIndices(&dev.colors_buf, &dev.indices)
                 .map_err(|e| format!("LampArray: {e}"))?;
             if dev.last_sent.len() != dev.scratch.len() {
                 dev.last_sent = dev.scratch.clone();
@@ -165,9 +225,22 @@ impl Client {
         Ok(())
     }
 
-    pub fn restore(&mut self) {
-        // Очищаем кэш последнего кадра; при освобождении объектов Windows сама возвращает подсветку.
+    pub fn resume(&mut self) {
+        init_winrt();
         for dev in &mut self.devices {
+            if dev.lamp_array.is_none() {
+                if let Ok(op) = LampArray::FromIdAsync(&dev.id) {
+                    dev.lamp_array = op.join().ok();
+                }
+            }
+            dev.last_sent.clear();
+        }
+    }
+
+    pub fn restore(&mut self) {
+        // Освобождаем объект LampArray, чтобы Windows сразу вернул системную подсветку.
+        for dev in &mut self.devices {
+            dev.lamp_array = None;
             dev.last_sent.clear();
         }
     }

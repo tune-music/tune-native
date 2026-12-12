@@ -1,12 +1,15 @@
 //! Подсветка клавиатуры: настройки, фоновый поток 30 FPS и универсальный выбор подключения
-//! (прямой USB HID, OpenRGB SDK, Razer Chroma, SteelSeries GG, Windows Dynamic Lighting или предпросмотр).
+//! (прямой USB HID Chilkey/QMK/VIA, OpenRGB SDK, Logitech LIGHTSYNC, Razer Chroma, SteelSeries GG, Windows Dynamic Lighting).
 
 pub mod chilkey;
 pub mod effects;
-pub mod layout;
+pub mod hid;
 pub mod lamparray;
+pub mod layout;
+pub mod logitech;
 pub mod openrgb;
 pub mod preview;
+pub mod qmk;
 pub mod razer;
 pub mod steelseries;
 
@@ -24,7 +27,7 @@ use crate::keylight::effects::{Engine, LedPoint, Rgb};
 use crate::keylight::layout::{preview_layout, PREVIEW_UNITS_W};
 use crate::player::SPECTRUM_BANDS;
 
-pub use effects::{Mode, Palette};
+pub use effects::{Backdrop, Mode, Palette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendKind {
@@ -80,6 +83,7 @@ pub struct Prefs {
     pub backend: BackendKind,
     pub mode: Mode,
     pub palette: Palette,
+    pub backdrop: Backdrop,
     pub brightness: f32,
     pub sensitivity: f32,
     pub smoothness: f32,
@@ -95,10 +99,11 @@ impl Default for Prefs {
             backend: BackendKind::Auto,
             mode: Mode::Bars,
             palette: Palette::Cover,
+            backdrop: Backdrop::Contrast,
             brightness: 0.85,
             sensitivity: 1.0,
             smoothness: 0.55,
-            background_glow: 0.08,
+            background_glow: 0.24,
             pause_restore: true,
             openrgb_addr: "127.0.0.1:6742".to_string(),
         }
@@ -119,10 +124,11 @@ fn parse(v: &Value) -> Prefs {
         backend: v["backend"].as_str().map(BackendKind::from_code).unwrap_or(base.backend),
         mode: v["mode"].as_str().map(Mode::from_code).unwrap_or(base.mode),
         palette: v["palette"].as_str().map(Palette::from_code).unwrap_or(base.palette),
+        backdrop: v["backdrop"].as_str().map(Backdrop::from_code).unwrap_or(base.backdrop),
         brightness: unit("brightness", base.brightness, 0.05, 1.0),
         sensitivity: unit("sensitivity", base.sensitivity, 0.2, 2.5),
         smoothness: unit("smoothness", base.smoothness, 0.0, 1.0),
-        background_glow: unit("backgroundGlow", base.background_glow, 0.0, 0.5),
+        background_glow: unit("backgroundGlow", base.background_glow, 0.0, 0.65),
         pause_restore: v["pauseRestore"].as_bool().unwrap_or(base.pause_restore),
         openrgb_addr: v["openrgbAddr"]
             .as_str()
@@ -138,6 +144,7 @@ fn serialize(prefs: &Prefs) -> Value {
         "backend": prefs.backend.code(),
         "mode": prefs.mode.code(),
         "palette": prefs.palette.code(),
+        "backdrop": prefs.backdrop.code(),
         "brightness": prefs.brightness,
         "sensitivity": prefs.sensitivity,
         "smoothness": prefs.smoothness,
@@ -193,7 +200,10 @@ impl Default for PlaybackSnap {
 pub enum Status {
     Off,
     PreviewOnly,
-    Searching(&'static str),
+    Searching {
+        target: &'static str,
+        detected: Vec<String>,
+    },
     Connected {
         backend: &'static str,
         device: String,
@@ -205,6 +215,7 @@ enum Cmd {
     Prefs(Prefs),
     Playback(PlaybackSnap),
     PreviewVisible(bool),
+    Reconnect,
     Shutdown,
 }
 
@@ -228,7 +239,10 @@ impl Handle {
         } else if prefs.backend == BackendKind::PreviewOnly {
             Status::PreviewOnly
         } else {
-            Status::Searching(prefs.backend.label())
+            Status::Searching {
+                target: prefs.backend.label(),
+                detected: Vec::new(),
+            }
         };
         let status = Arc::new(Mutex::new(initial_status));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -265,6 +279,10 @@ impl Handle {
         let _ = self.tx.send(Cmd::PreviewVisible(visible));
     }
 
+    pub fn reconnect(&self) {
+        let _ = self.tx.send(Cmd::Reconnect);
+    }
+
     pub fn preview_colors(&self) -> Vec<Rgb> {
         self.preview_colors.lock().unwrap().clone()
     }
@@ -296,7 +314,9 @@ impl Drop for Handle {
 
 enum ActiveBackend {
     DirectChilkey(chilkey::Client),
+    DirectQmk(qmk::Client),
     OpenRgb(openrgb::Client),
+    Logitech(logitech::Client),
     Razer(razer::Client),
     SteelSeries(steelseries::Client),
     DynamicLighting(lamparray::Client),
@@ -306,7 +326,9 @@ impl ActiveBackend {
     fn label(&self) -> &'static str {
         match self {
             ActiveBackend::DirectChilkey(_) => "USB HID",
+            ActiveBackend::DirectQmk(_) => "QMK / VIA",
             ActiveBackend::OpenRgb(_) => "OpenRGB",
+            ActiveBackend::Logitech(_) => "Logitech LIGHTSYNC",
             ActiveBackend::Razer(_) => "Razer Chroma",
             ActiveBackend::SteelSeries(_) => "SteelSeries GG",
             ActiveBackend::DynamicLighting(_) => "Windows Dynamic Lighting",
@@ -316,7 +338,9 @@ impl ActiveBackend {
     fn summary(&self) -> (String, usize) {
         match self {
             ActiveBackend::DirectChilkey(c) => c.device_summary(),
+            ActiveBackend::DirectQmk(c) => c.device_summary(),
             ActiveBackend::OpenRgb(c) => c.device_summary(),
+            ActiveBackend::Logitech(c) => c.device_summary(),
             ActiveBackend::Razer(c) => c.device_summary(),
             ActiveBackend::SteelSeries(c) => c.device_summary(),
             ActiveBackend::DynamicLighting(c) => c.device_summary(),
@@ -326,7 +350,9 @@ impl ActiveBackend {
     fn apply(&mut self, engine: &Engine, prefs: &Prefs, cover: Rgb, accent: Rgb) -> Result<(), String> {
         match self {
             ActiveBackend::DirectChilkey(c) => c.apply(engine, prefs, cover, accent),
+            ActiveBackend::DirectQmk(c) => c.apply(engine, prefs, cover, accent),
             ActiveBackend::OpenRgb(c) => c.apply(engine, prefs, cover, accent).map_err(|e| e.to_string()),
+            ActiveBackend::Logitech(c) => c.apply(engine, prefs, cover, accent),
             ActiveBackend::Razer(c) => c.apply(engine, prefs, cover, accent),
             ActiveBackend::SteelSeries(c) => c.apply(engine, prefs, cover, accent),
             ActiveBackend::DynamicLighting(c) => c.apply(engine, prefs, cover, accent),
@@ -334,15 +360,23 @@ impl ActiveBackend {
     }
 
     fn resume(&mut self) {
-        if let ActiveBackend::DirectChilkey(c) = self {
-            c.resume();
+        match self {
+            ActiveBackend::DirectChilkey(c) => c.resume(),
+            ActiveBackend::DirectQmk(c) => c.resume(),
+            ActiveBackend::OpenRgb(c) => c.resume(),
+            ActiveBackend::Logitech(c) => c.resume(),
+            ActiveBackend::SteelSeries(c) => c.resume(),
+            ActiveBackend::DynamicLighting(c) => c.resume(),
+            ActiveBackend::Razer(_) => {}
         }
     }
 
     fn restore(&mut self) {
         match self {
             ActiveBackend::DirectChilkey(c) => c.restore(),
+            ActiveBackend::DirectQmk(c) => c.restore(),
             ActiveBackend::OpenRgb(c) => c.restore(),
+            ActiveBackend::Logitech(c) => c.restore(),
             ActiveBackend::Razer(c) => c.restore(),
             ActiveBackend::SteelSeries(c) => c.restore(),
             ActiveBackend::DynamicLighting(c) => c.restore(),
@@ -360,21 +394,54 @@ impl ActiveBackend {
             _ => {}
         }
     }
+
+    fn is_alive(&mut self) -> bool {
+        match self {
+            ActiveBackend::DirectChilkey(c) => c.is_alive(),
+            ActiveBackend::DirectQmk(c) => c.is_alive(),
+            ActiveBackend::OpenRgb(c) => c.is_alive(),
+            ActiveBackend::Logitech(c) => c.is_alive(),
+            ActiveBackend::Razer(c) => c.is_alive(),
+            ActiveBackend::SteelSeries(c) => c.is_alive(),
+            ActiveBackend::DynamicLighting(c) => c.is_alive(),
+        }
+    }
+}
+
+fn detected_keyboard_names() -> Vec<String> {
+    let mut names = Vec::new();
+    for kb in hid::connected_keyboards() {
+        let label = if !kb.name.is_empty() {
+            kb.name
+        } else {
+            format!("{:04X}:{:04X}", kb.vid, kb.pid)
+        };
+        if !names.contains(&label) {
+            names.push(label);
+        }
+    }
+    names
 }
 
 fn try_connect(kind: BackendKind, openrgb_addr: &str) -> Option<ActiveBackend> {
     match kind {
         BackendKind::Auto => {
-            if let Ok(c) = chilkey::Client::connect() {
-                return Some(ActiveBackend::DirectChilkey(c));
-            }
             if let Ok(c) = openrgb::Client::connect(openrgb_addr) {
                 return Some(ActiveBackend::OpenRgb(c));
             }
-            if let Ok(c) = razer::Client::connect() {
+            if let Ok(c) = chilkey::Client::connect() {
+                return Some(ActiveBackend::DirectChilkey(c));
+            }
+            if let Ok(c) = qmk::Client::connect() {
+                return Some(ActiveBackend::DirectQmk(c));
+            }
+            if let Ok(c) = logitech::Client::connect() {
+                return Some(ActiveBackend::Logitech(c));
+            }
+            if let Ok(c) = razer::Client::connect(true) {
                 return Some(ActiveBackend::Razer(c));
             }
-            if let Ok(c) = steelseries::Client::connect() {
+            if let Ok(c) = steelseries::Client::connect(true) {
                 return Some(ActiveBackend::SteelSeries(c));
             }
             if let Ok(c) = lamparray::Client::connect() {
@@ -382,7 +449,10 @@ fn try_connect(kind: BackendKind, openrgb_addr: &str) -> Option<ActiveBackend> {
             }
             None
         }
-        BackendKind::DirectHid => chilkey::Client::connect().ok().map(ActiveBackend::DirectChilkey),
+        BackendKind::DirectHid => chilkey::Client::connect()
+            .ok()
+            .map(ActiveBackend::DirectChilkey)
+            .or_else(|| qmk::Client::connect().ok().map(ActiveBackend::DirectQmk)),
         BackendKind::OpenRgb => openrgb::Client::connect(openrgb_addr).ok().map(ActiveBackend::OpenRgb),
         BackendKind::DynamicLighting => lamparray::Client::connect().ok().map(ActiveBackend::DynamicLighting),
         BackendKind::PreviewOnly => None,
@@ -417,10 +487,16 @@ fn run_worker(
     let mut restored_on_pause = false;
     let mut last_tick = Instant::now();
 
-    // Фоновый поиск устройств, чтобы сетевые/USB-таймауты не тормозили предпросмотр.
-    let (probe_tx, probe_rx) = mpsc::channel::<(u64, Option<ActiveBackend>)>();
+    // Фоновый поиск устройств и hot-plug отслеживание, чтобы USB/HID-опрос не тормозил предпросмотр.
+    let (probe_tx, probe_rx) = mpsc::channel::<(u64, Option<ActiveBackend>, Vec<String>)>();
     let mut probe_inflight = false;
     let mut probe_gen = 0u64;
+
+    let (sig_tx, sig_rx) = mpsc::channel::<(Vec<(u16, u16)>, Vec<String>)>();
+    let mut sig_inflight = false;
+    let mut known_sig: Vec<(u16, u16)> = Vec::new();
+    let mut last_detected: Vec<String> = Vec::new();
+    let mut last_sig_check = Instant::now() - Duration::from_secs(5);
 
     loop {
         let active_loop = prefs.enabled || preview_visible;
@@ -458,6 +534,10 @@ fn run_worker(
             }
             Cmd::PreviewVisible(vis) => {
                 *preview_visible = vis;
+            }
+            Cmd::Reconnect => {
+                *disconnect_backend = true;
+                *last_connect_try = Instant::now() - Duration::from_secs(10);
             }
             Cmd::Shutdown => {
                 *quit = true;
@@ -506,8 +586,9 @@ fn run_worker(
         }
 
         // Забираем результат фонового поиска клавиатуры, если он уже завершился.
-        while let Ok((gen, found)) = probe_rx.try_recv() {
+        while let Ok((gen, found, detected)) = probe_rx.try_recv() {
             probe_inflight = false;
+            last_detected = detected;
             if gen == probe_gen && prefs.enabled && prefs.backend != BackendKind::PreviewOnly && backend.is_none() {
                 if let Some(b) = found {
                     let (device, leds) = b.summary();
@@ -524,6 +605,42 @@ fn run_worker(
             }
         }
 
+        // Отслеживаем подключение / отключение USB-клавиатур в фоне, не блокируя 30 FPS цикл.
+        while let Ok((new_sig, detected)) = sig_rx.try_recv() {
+            sig_inflight = false;
+            last_detected = detected;
+            let sig_changed = new_sig != known_sig;
+            known_sig = new_sig;
+            if let Some(ref mut b) = backend {
+                let alive = if sig_changed || matches!(b, ActiveBackend::OpenRgb(_)) {
+                    b.is_alive()
+                } else {
+                    true
+                };
+                if !alive {
+                    b.restore();
+                    backend = None;
+                    restored_on_pause = false;
+                    last_connect_try = Instant::now() - Duration::from_secs(10);
+                }
+            } else if sig_changed {
+                last_connect_try = Instant::now() - Duration::from_secs(10);
+            }
+        }
+
+        if prefs.enabled
+            && prefs.backend != BackendKind::PreviewOnly
+            && !sig_inflight
+            && last_sig_check.elapsed() >= Duration::from_millis(1500)
+        {
+            last_sig_check = Instant::now();
+            sig_inflight = true;
+            let stx = sig_tx.clone();
+            std::thread::spawn(move || {
+                let _ = stx.send((hid::keyboard_signature(), detected_keyboard_names()));
+            });
+        }
+
         let now = Instant::now();
         let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.005, 0.2);
         last_tick = now;
@@ -537,7 +654,10 @@ fn run_worker(
             }
             *status_slot.lock().unwrap() = Status::PreviewOnly;
         } else if backend.is_none() {
-            *status_slot.lock().unwrap() = Status::Searching(prefs.backend.label());
+            *status_slot.lock().unwrap() = Status::Searching {
+                target: prefs.backend.label(),
+                detected: last_detected.clone(),
+            };
             if !probe_inflight && last_connect_try.elapsed() >= Duration::from_millis(2500) {
                 last_connect_try = Instant::now();
                 probe_inflight = true;
@@ -547,7 +667,8 @@ fn run_worker(
                 let gen = probe_gen;
                 std::thread::spawn(move || {
                     let res = try_connect(kind, &addr);
-                    let _ = ptx.send((gen, res));
+                    let detected = detected_keyboard_names();
+                    let _ = ptx.send((gen, res, detected));
                 });
             }
         }
@@ -627,7 +748,10 @@ fn run_worker(
         if let Some(b) = &mut backend {
             if b.apply(&engine, &prefs, playback.cover, playback.accent).is_err() {
                 backend = None;
-                *status_slot.lock().unwrap() = Status::Searching(prefs.backend.label());
+                *status_slot.lock().unwrap() = Status::Searching {
+                    target: prefs.backend.label(),
+                    detected: last_detected.clone(),
+                };
             }
         }
     }
@@ -636,7 +760,7 @@ fn run_worker(
 static WATCHDOG_SPAWNED: AtomicBool = AtomicBool::new(false);
 
 pub fn restore_from_backup() -> bool {
-    chilkey::restore_from_backup()
+    chilkey::restore_from_backup() | qmk::restore_from_backup()
 }
 
 pub(crate) fn ensure_watchdog() {
@@ -681,10 +805,11 @@ mod tests {
             backend: BackendKind::OpenRgb,
             mode: Mode::LyricsLetters,
             palette: Palette::Spectrum,
+            backdrop: Backdrop::Aurora,
             brightness: 0.72,
             sensitivity: 1.4,
             smoothness: 0.3,
-            background_glow: 0.12,
+            background_glow: 0.32,
             pause_restore: false,
             openrgb_addr: "127.0.0.1:7777".into(),
         };

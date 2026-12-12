@@ -245,6 +245,7 @@ pub struct Player {
     active: Arc<AtomicUsize>,
     /// Затухание играющего трека и нарастание следующего.
     fade_out: Arc<Mutex<Option<FadeOut>>>,
+    pending_fade_out: Arc<Mutex<Option<(u64, FadeOut, Option<Clock>, (f32, f32))>>>,
     fade_in: Arc<Mutex<Option<(f32, f32)>>>,
     /// Загрузка и файл трека, который затихает после перехода.
     fading: Arc<Mutex<Option<(Option<Arc<Progress>>, Option<PathBuf>)>>>,
@@ -736,6 +737,7 @@ impl Player {
             outputs: Arc::new(outputs),
             active: Arc::default(),
             fade_out: Arc::default(),
+            pending_fade_out: Arc::default(),
             fade_in: Arc::default(),
             fading: Arc::default(),
             current: Arc::default(),
@@ -780,6 +782,7 @@ impl Player {
     /// Останавливает текущий трек и отменяет его загрузку. Вернёт номер нового запуска.
     pub fn stop(&self) -> u64 {
         self.clear_fading();
+        *self.pending_fade_out.lock().unwrap() = None;
         self.fade_in.lock().unwrap().take();
         self.output().clear();
         if let Some(old) = self.current.lock().unwrap().take() {
@@ -797,9 +800,8 @@ impl Player {
     /// запуск нарастает между `fade_in` на другом выводе. Вернёт номер нового запуска.
     pub fn crossfade(&self, out: (f32, f32), fade_in: (f32, f32)) -> u64 {
         self.clear_fading();
-        if let Some(fade) = self.fade_out.lock().unwrap().take() {
-            fade.arm(out.0, out.1);
-        }
+        let old_fade = self.fade_out.lock().unwrap().take();
+        let old_clock = self.clock.lock().unwrap().clone();
         let generation = self.generation.load(Ordering::Acquire);
         let progress = self.current.lock().unwrap().take();
         let file = self.current_file.lock().unwrap().take().unwrap_or_else(|| Self::temp_path(generation));
@@ -808,7 +810,9 @@ impl Player {
         self.output().clear();
         *self.fade_in.lock().unwrap() = Some(fade_in);
         self.hold.store(false, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+        let new_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.pending_fade_out.lock().unwrap() = old_fade.map(|fade| (new_gen, fade, old_clock, out));
+        new_gen
     }
 
     /// Блокирует поток до начала звука, поэтому зовётся в фоне.
@@ -886,6 +890,10 @@ impl Player {
         };
         // Пока декодер открывался, могли включить другой трек.
         if self.generation.load(Ordering::Acquire) != generation {
+            let mut slot = self.pending_fade_out.lock().unwrap();
+            if slot.as_ref().is_some_and(|(gen, _, _, _)| *gen == generation) {
+                *slot = None;
+            }
             return Ok(());
         }
         let fade_in = self.fade_in.lock().unwrap().take();
@@ -902,8 +910,17 @@ impl Player {
         let spatial = crate::spatial::Spatial::new(stretched, self.eight_d.clone());
         output.append(crate::reverb::Reverb::new(spatial, self.reverb.clone()));
         // Если переход начинается не с нуля, новый трек сразу встаёт на свою точку.
-        if let Some((start, _)) = fade_in.filter(|(start, _)| *start > 0.05) {
+        if let Some((start, _)) = fade_in.filter(|(start, _)| *start >= 0.08) {
             let _ = output.try_seek(Duration::from_secs_f32(start));
+        }
+        let pending_out = {
+            let mut slot = self.pending_fade_out.lock().unwrap();
+            if slot.as_ref().is_some_and(|(gen, _, _, _)| *gen == generation) { slot.take() } else { None }
+        };
+        if let Some((_, old_fade, old_clock, out)) = pending_out {
+            let live = old_clock.as_ref().map_or(out.0, |c| c.get().as_secs_f32());
+            let anchored = crate::crossfade::anchor_out(out, live);
+            old_fade.arm(anchored.0, anchored.1);
         }
         if self.hold.swap(false, Ordering::AcqRel) {
             output.pause();
