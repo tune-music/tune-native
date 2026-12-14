@@ -2,7 +2,7 @@
 
 Нативный клиент Яндекс Музыки для Windows на Rust. Интерфейс рисуется видеокартой (DirectX 12 или Vulkan, с автоматическим переходом на процессор при необходимости) в одном процессе.
 
-[Сайт](https://tune-music.github.io/tune/) · [Скачать установщик](https://github.com/tune-music/tune-native/releases/latest)
+[Сайт](https://tune-music.github.io/) · [Скачать установщик](https://github.com/tune-music/tune-native/releases/latest)
 
 ## Возможности
 

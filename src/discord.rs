@@ -17,9 +17,9 @@ use crate::api;
 /// Приложение Discord по умолчанию — то же, что у Tune Client. Его название не видно:
 /// Tune подставляет своё.
 const DEFAULT_APP_ID: &str = "1300258490815741952";
-pub const TUNE_SITE: &str = "https://tune-music.github.io/tune/";
+pub const TUNE_SITE: &str = "https://tune-music.github.io/";
 /// Значок Tune: Discord берёт картинки только по ссылке.
-const TUNE_ICON: &str = "https://raw.githubusercontent.com/tune-music/tune/main/src-tauri/icons/128x128@2x.png";
+const TUNE_ICON: &str = "https://raw.githubusercontent.com/tune-music/tune-native/main/assets/tune.png";
 
 /// Куда ведёт клик по названию, исполнителю, обложке или значку.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

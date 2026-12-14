@@ -39,7 +39,7 @@ impl Client {
             "description": "Светомузыка и подсветка текста треков",
             "author": {
                 "name": "Tune",
-                "contact": "https://tune-music.github.io/tune/"
+                "contact": "https://tune-music.github.io/"
             },
             "device_supported": ["keyboard"],
             "category": "application"
