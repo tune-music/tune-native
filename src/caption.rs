@@ -19,9 +19,9 @@ use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, GetClientRect, IsZoomed, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS,
+    CallWindowProcW, GetClientRect, IsIconic, IsWindowVisible, IsZoomed, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS,
     SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_ACTIVATE, WM_ENDSESSION, WM_MOUSEMOVE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WNDPROC, IDC_HAND, LoadCursorW, SetCursor, WM_SETCURSOR, SIZE_MAXIMIZED, SIZE_RESTORED, WM_EXITSIZEMOVE, WM_SIZE,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SHOWWINDOW, WNDPROC, IDC_HAND, LoadCursorW, SetCursor, WM_SETCURSOR, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, WM_EXITSIZEMOVE, WM_SIZE,
 };
 
 /// Высота полосы в точках при масштабе 100%.
@@ -36,6 +36,8 @@ static MAX_PRESSED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(true);
 /// Полосы нет: клип во весь экран.
 static HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Окно видно пользователю (не свёрнуто и не спрятано в трей).
+static VISIBLE: AtomicBool = AtomicBool::new(true);
 
 type Channel = (UnboundedSender<()>, Mutex<Option<UnboundedReceiver<()>>>);
 static EVENTS: OnceLock<Channel> = OnceLock::new();
@@ -78,6 +80,14 @@ pub fn hidden() -> bool {
 /// Окно в фокусе: в неактивном подпись и значки тусклее, как у системного заголовка.
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn visible() -> bool {
+    VISIBLE.load(Ordering::Relaxed)
+}
+
+pub fn set_visible(visible: bool) {
+    set(&VISIBLE, visible);
 }
 
 pub fn zoomed(hwnd: isize) -> bool {
@@ -216,16 +226,32 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
             crate::placement::save(hwnd as isize);
             result
         }
+        WM_SHOWWINDOW => {
+            let shown = wparam != 0 && unsafe { IsIconic(hwnd) } == 0;
+            set(&VISIBLE, shown);
+            unsafe { next(hwnd, message, wparam, lparam) }
+        }
         WM_SIZE => {
             match wparam as u32 {
-                SIZE_MAXIMIZED => crate::placement::zoom_changed(hwnd as isize, true),
-                SIZE_RESTORED => crate::placement::zoom_changed(hwnd as isize, false),
+                SIZE_MINIMIZED => set(&VISIBLE, false),
+                SIZE_MAXIMIZED => {
+                    crate::placement::zoom_changed(hwnd as isize, true);
+                    set(&VISIBLE, unsafe { IsWindowVisible(hwnd) } != 0);
+                }
+                SIZE_RESTORED => {
+                    crate::placement::zoom_changed(hwnd as isize, false);
+                    set(&VISIBLE, unsafe { IsWindowVisible(hwnd) } != 0);
+                }
                 _ => {}
             }
             unsafe { next(hwnd, message, wparam, lparam) }
         }
         WM_ACTIVATE => {
-            set(&ACTIVE, wparam & 0xFFFF != 0);
+            let active = wparam & 0xFFFF != 0;
+            set(&ACTIVE, active);
+            if active && unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 } {
+                set(&VISIBLE, true);
+            }
             unsafe { next(hwnd, message, wparam, lparam) }
         }
         WM_ENDSESSION if wparam != 0 => {

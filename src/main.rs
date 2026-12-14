@@ -69,7 +69,7 @@ use api::{Album, AlbumKind, Artist, Card, Found, Home, HomeBlock, HomeItem, Pin,
 use media::Media;
 use player::Player;
 use raw_window_handle::RawWindowHandle;
-use settings::{AquariumPrefs, GlassPrefs, Skin, Look, Quality, Repeat, Settings};
+use settings::{GlassPrefs, Look, Quality, Repeat, Settings, Skin, SkinPrefs};
 
 /// Шаг перерисовки, пока идёт клип и больше ничего не движется.
 const CLIP_FRAME: Duration = Duration::from_micros(16_667);
@@ -79,9 +79,8 @@ const SPLASH_MAX: Duration = Duration::from_secs(10);
 const SPLASH_FADE: Duration = Duration::from_millis(350);
 const SPLASH_BAR: f32 = 180.0;
 const TICK: Duration = Duration::from_millis(500);
+const TICK_HIDDEN: Duration = Duration::from_secs(1);
 const CROSS_TICK: Duration = Duration::from_millis(50);
-/// Как часто окно забирает пришедшее от Ynison и отправляет своё.
-const YNISON_TICK: Duration = Duration::from_millis(300);
 const COVER: f32 = 40.0;
 const BAR_COVER: f32 = 52.0;
 /// Ссылка, которой запустили Tune, открывается чуть позже первого экрана.
@@ -331,6 +330,7 @@ const PLUS_RESERVE: f32 = 46.0;
 const ONLINE_CHECK: Duration = Duration::from_secs(10);
 /// Как часто сверять «Мне нравится» с Яндексом: лайки с других устройств.
 const SYNC_EVERY: Duration = Duration::from_secs(30);
+const SYNC_HIDDEN: Duration = Duration::from_secs(120);
 /// Альбомы, исполнители и плейлисты ревизий не знают: их перечитываем реже, раз в столько сверок.
 const SYNC_PAGES_EVERY: u32 = 10;
 /// Место под «123 трека» после названия плейлиста.
@@ -666,16 +666,17 @@ fn spoof_search(which: SpoofList, text: &str, token: &str) -> Result<Vec<SpoofIt
     })
 }
 
-/// Переключатели темы Aquarium.
+/// Переключатели темы с фоном.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AquaSwitch {
+enum ThemeSwitch {
     Live,
-    Bubbles,
+    Particles,
+    Reactive,
 }
 
 /// Ползунки «Кастомизации».
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AquaKnob {
+enum ThemeKnob {
     Dim,
     BackdropBlur,
     PanelBlur,
@@ -1502,11 +1503,12 @@ struct App {
     lyrics_sources: lyrics::Sources,
     lyrics_size: u8,
     skin: Skin,
-    aquarium: AquariumPrefs,
+    themes: SkinPrefs,
     glass: GlassPrefs,
     /// Видео живого фона темы; `None` — фон неподвижный.
     backdrop: Option<video::Video>,
     backdrop_loading: bool,
+    was_visible: bool,
     /// Экран загрузки: когда показан и когда начал уходить.
     splash: Option<(Instant, Option<Instant>)>,
     /// Текст песни или очередь закрываются: насколько ушли вниз и растаяли, потом — «назад».
@@ -2109,8 +2111,8 @@ enum Message {
     SpoofTrack(Result<Vec<Track>, String>),
     SpoofLists(String, Result<SpoofLists, String>),
     SkinSet(Skin),
-    AquaToggle(AquaSwitch),
-    AquaSet(AquaKnob, f32),
+    ThemeToggle(ThemeSwitch),
+    ThemeSet(ThemeKnob, f32),
     GlassToggle,
     /// Проверить обновления; `true` — по кнопке, тогда виден и ответ «новее нет».
     UpdateCheck(bool),
@@ -2174,12 +2176,12 @@ impl App {
         if let Some(look) = std::env::var("TUNE_LOOK").ok().and_then(|code| Look::ALL.into_iter().find(|look| look.label() == code || format!("{look:?}").eq_ignore_ascii_case(&code))) {
             saved.look = look;
         }
-        if let Some(skin) = std::env::var("TUNE_SKIN").ok().and_then(|code| Skin::ALL.into_iter().find(|skin| skin.label().eq_ignore_ascii_case(&code))) {
+        if let Some(skin) = std::env::var("TUNE_SKIN").ok().and_then(|code| Skin::ALL.into_iter().find(|skin| skin.code().eq_ignore_ascii_case(&code) || skin.label().eq_ignore_ascii_case(&code))) {
             saved.skin = skin;
         }
         // Тема ставится до первого кадра, чтобы окно не мигнуло чужими цветами.
-        ui::set_light(look_light(saved.look) && saved.skin != Skin::Aquarium);
-        ui::set_aquarium(saved.skin == Skin::Aquarium);
+        ui::set_light(look_light(saved.look) && !saved.skin.has_backdrop());
+        ui::set_skin(saved.skin);
         let downloads = offline::load();
         let token = api::load_token();
         let token_known = token.is_some();
@@ -2372,10 +2374,11 @@ impl App {
             lyrics_sources: saved.lyrics,
             lyrics_size: saved.lyrics_size,
             skin: saved.skin,
-            aquarium: saved.aquarium,
+            themes: saved.themes,
             glass: GlassPrefs { on: saved.glass.on || std::env::var_os("TUNE_GLASS").is_some(), ..saved.glass },
             backdrop: None,
             backdrop_loading: false,
+            was_visible: START_VISIBLE.load(Ordering::Relaxed),
             // Экран загрузки, пока не пришёл аккаунт. У предпросмотров его нет: им нужна страница.
             splash: (token_known && matches!(preview, None | Some(Preview::Splash))).then(|| (Instant::now(), None)),
             lyrics_closing: None,
@@ -2527,6 +2530,9 @@ impl App {
     }
 
     fn animating(&self) -> bool {
+        if !caption::visible() {
+            return false;
+        }
         self.ui_animating()
             || self.clip.as_ref().is_some_and(clips::Watch::moving)
             || (self.section == Section::Settings && self.settings_tab == SettingsTab::Keyboard && (self.keyboard_prefs.enabled || self.is_playing()))
@@ -2534,6 +2540,9 @@ impl App {
 
     /// Анимации интерфейса: им нужен каждый кадр монитора.
     fn ui_animating(&self) -> bool {
+        if !caption::visible() {
+            return false;
+        }
         self.splash.is_some() || self.pin_fade.busy() || self.drag.is_some() || self.queue_scroll.is_some() || (self.section == Section::Lyrics && self.lyrics_back < 1.0) || self.page_veil > 0.0 || self.area_veil > 0.0 || self.track_veil > 0.0 || self.bar_top != self.bar_top_target() || (self.section == Section::Lyrics && self.lyrics_shown != self.lyrics_target) || !self.cover_fades.is_empty() || self.menu_fade.busy() || self.eq_fade.busy() || self.devices_fade.busy() || self.chips_shown < 1.0 || self.lyrics_closing.is_some() || self.lyrics_dots() || (self.section == Section::Lyrics && self.lyrics_hold.is_some()) || self.page_menu_fade.busy() || self.dialog_fade.busy() || self.full_fade.busy() || self.vibe_moving() || (self.full_fade.item.is_some() && !same_color(self.full_tint, self.full_target())) || self.notice_fade.busy() || self.wheel_turn != self.wheel_target || self.wheel_reveal != if self.wheel_open { 1.0 } else { 0.0 }
             || (self.wheel_ready() && self.wheel_arrow < 1.0)
             || self.word_now() != self.word_for
@@ -2671,7 +2680,40 @@ impl App {
     /// Видео фона стоит на одном кадре: живой фон выключен или лёгкая версия. Кадр нужен и
     /// тогда — его размывает стекло панелей.
     fn backdrop_hold(&self) -> bool {
-        !self.aquarium.live || self.lite
+        !self.themes.aquarium.live || self.lite || !caption::visible()
+    }
+
+    fn sync_player_analysis(&self) {
+        if let Some(p) = &self.player {
+            let visible = caption::visible();
+            let levels = visible && !self.lite && (self.full_fade.item.is_some() || (self.skin == Skin::NightOfKnights && self.themes.knights.reactive));
+            let kb_preview = visible && self.section == Section::Settings && self.settings_tab == SettingsTab::Keyboard;
+            let spectrum = self.keyboard_prefs.enabled || kb_preview;
+            p.set_analysis(levels, spectrum);
+        }
+    }
+
+    fn sync_visibility(&mut self) -> Task<Message> {
+        let visible = caption::visible();
+        if visible == self.was_visible {
+            return Task::none();
+        }
+        self.was_visible = visible;
+        let bg = self.backdrop_load();
+        self.sync_player_analysis();
+        if visible {
+            if self.look == Look::System {
+                self.apply_look();
+            }
+            let scroll = if self.list_offset > 0.0 {
+                operation::scroll_to(Id::new(LIST), scrollable::AbsoluteOffset { x: 0.0, y: self.list_offset })
+            } else {
+                Task::none()
+            };
+            Task::batch([bg, scroll, self.visible_covers()])
+        } else {
+            bg
+        }
     }
 
     /// Запускает или гасит видео фона под текущие настройки. Видео темы при первом
@@ -2694,8 +2736,8 @@ impl App {
     }
 
     fn apply_look(&self) {
-        // Aquarium всегда тёмная: белый текст на бирюзовой воде.
-        ui::set_light(look_light(self.look) && self.skin != Skin::Aquarium);
+        // Темы с фоном всегда тёмные: светлый текст поверх стекла и арта.
+        ui::set_light(look_light(self.look) && !self.skin.has_backdrop());
         if let Some(hwnd) = self.hwnd {
             paint_caption(hwnd);
         }
@@ -2768,7 +2810,7 @@ impl App {
     }
 
     fn save_settings(&self) {
-        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, eq: self.eq, crossfade: self.crossfade, normalize: self.normalize, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, aquarium: self.aquarium, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
+        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, eq: self.eq, crossfade: self.crossfade, normalize: self.normalize, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, themes: self.themes, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
     }
 
     /// Куда идти дальше кнопкой или по концу трека. В волне повтора нет: она бесконечна.
@@ -4064,7 +4106,8 @@ impl App {
         let grip = mouse_area(container(ui::icon(ui::GRIP, 18.0, iced::Color::WHITE)).padding(4).style(ui::overlay)).on_press(Message::DragStart(DragList::Lists, index)).interaction(mouse::Interaction::Grab);
         let grip = container(hint(grip, "Перетащить")).padding(CARD_PAD + 8.0);
         let Some((_, from, over)) = self.drag.filter(|(dragged, _, _)| *dragged == DragList::Lists) else { return stack![card, grip].into() };
-        let card: Element<'a, Message> = if index == from { reveal(card).veil(ui::c().content.scale_alpha(0.6)).into() } else { card };
+        let veil = if self.skin.has_backdrop() { iced::Color::BLACK.scale_alpha(0.35) } else { ui::c().content.scale_alpha(0.6) };
+        let card: Element<'a, Message> = if index == from { reveal(card).veil(veil).into() } else { card };
         let mut layers = stack![mouse_area(card).on_move(move |point| Message::DragOver(index, point.x)), grip];
         if let Some((_, after)) = over.filter(|(at, after)| *at == index && drop_index(from, *at, *after).is_some()) {
             let line = container(Space::new()).width(3).height(Length::Fill).style(|_| container::Style::default().background(ui::c().accent));
@@ -4082,7 +4125,8 @@ impl App {
     /// встанет, отмечено линией.
     fn drag_target<'a>(&self, row: Element<'a, Message>, list: DragList, index: usize) -> Element<'a, Message> {
         let Some((_, from, over)) = self.drag.filter(|(dragged, _, _)| *dragged == list) else { return row };
-        let row: Element<'a, Message> = if index == from { reveal(row).veil(ui::c().content.scale_alpha(0.6)).into() } else { row };
+        let veil = if self.skin.has_backdrop() { iced::Color::BLACK.scale_alpha(0.35) } else { ui::c().content.scale_alpha(0.6) };
+        let row: Element<'a, Message> = if index == from { reveal(row).veil(veil).into() } else { row };
         let mut layers = stack![mouse_area(row).on_move(move |point| Message::DragOver(index, point.y))];
         if let Some((_, below)) = over.filter(|(at, below)| *at == index && drop_index(from, *at, *below).is_some()) {
             let line = container(Space::new()).width(Length::Fill).height(2).style(|_| container::Style::default().background(ui::c().accent));
@@ -4151,7 +4195,7 @@ impl App {
     /// Цвет обложки играющего трека: по крупной, а пока её нет — по уже загруженной мелкой.
     /// Живой фон плеера на весь экран просит кадры, пока играет музыка или он ещё замирает.
     fn vibe_moving(&self) -> bool {
-        self.full_fade.item.is_some() && !self.lite && (self.is_playing() || self.vibe_speed > 0.0)
+        caption::visible() && self.full_fade.item.is_some() && !self.lite && (self.is_playing() || self.vibe_speed > 0.0)
     }
 
     fn vibe_step(&mut self, elapsed: f32) {
@@ -4430,7 +4474,7 @@ impl App {
                 }
             }
         }
-        TICK
+        if caption::visible() { TICK } else { TICK_HIDDEN }
     }
 
     /// Как только трек заиграл, начинает качать следующий: переключение на него и переход
@@ -5312,6 +5356,14 @@ impl App {
             let queue = self.queue_scroll_step(elapsed);
             let edge = self.drag_scroll(elapsed);
             let clip = self.clip_step();
+            if let Some((shown, closing)) = self.splash {
+                match closing {
+                    Some(at) if at.elapsed() >= SPLASH_FADE => self.splash = None,
+                    Some(_) => {}
+                    None if shown.elapsed() >= SPLASH_MAX => self.splash_close(),
+                    None => {}
+                }
+            }
             self.last_frame = Some(now).filter(|_| self.animating());
             return Task::batch([lyrics, queue, edge, self.visible_covers(), clip]);
         }
@@ -5390,19 +5442,21 @@ impl App {
         }
         if place == self.list_place() {
             let tabbed = matches!(self.section, Section::Search | Section::Home | Section::Books | Section::Kids | Section::Landing);
-            if tabbed && (self.search_tab, self.home_tab) != tab {
-                // Другая вкладка проявляется на месте, без сдвига: шапка и кнопки не трогаются.
-                self.area_veil = 1.0;
-            } else if tabbed {
-                // Результаты пришли: они проявляются, если переход вкладки уже закончился.
-                if loading && !self.area_loading() && self.area_veil == 0.0 {
-                    self.area_veil = 0.85;
+            if !self.skin.has_backdrop() {
+                if tabbed && (self.search_tab, self.home_tab) != tab {
+                    // Другая вкладка проявляется на месте, без сдвига: шапка и кнопки не трогаются.
+                    self.area_veil = 1.0;
+                } else if tabbed {
+                    // Результаты пришли: они проявляются, если переход вкладки уже закончился.
+                    if loading && !self.area_loading() && self.area_veil == 0.0 {
+                        self.area_veil = 0.85;
+                    }
+                } else if !ready && self.page_ready() && self.page_veil == 0.0 {
+                    // Страница дождалась данных: они проявляются, а не выскакивают. Если переход
+                    // ещё идёт, второй не начинается, иначе страница дёрнется дважды.
+                    self.page_veil = 0.85;
+                    self.page_shift = (0.0, PAGE_SHIFT / 2.0);
                 }
-            } else if !ready && self.page_ready() && self.page_veil == 0.0 {
-                // Страница дождалась данных: они проявляются, а не выскакивают. Если переход
-                // ещё идёт, второй не начинается, иначе страница дёрнется дважды.
-                self.page_veil = 0.85;
-                self.page_shift = (0.0, PAGE_SHIFT / 2.0);
             }
         }
         self.sync_overlays();
@@ -5419,7 +5473,7 @@ impl App {
         if self.covers.len() > COVERS_LIMIT {
             self.prune_covers();
         }
-        let covers = self.visible_covers();
+        let covers = if caption::visible() { self.visible_covers() } else { Task::none() };
         let track = self.current_track().cloned();
         let playing = self.active && !self.player.as_ref().is_none_or(Player::is_paused);
         let position = self.player.as_ref().filter(|_| self.active).map_or(Duration::ZERO, Player::position);
@@ -5429,6 +5483,10 @@ impl App {
         tray::sync(self.is_playing(), ui::is_light());
         self.discord_sync(track.as_ref(), playing, position);
         self.keyboard_sync(track.as_ref(), playing, position);
+        self.sync_player_analysis();
+        if self.ynison.is_some() {
+            let _ = self.ynison_push();
+        }
         Task::batch([task, snap, more, covers, lyrics])
     }
 
@@ -5467,6 +5525,9 @@ impl App {
 
     /// Пелена над областью под вкладками.
     fn area<'a>(&self, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+        if self.skin.has_backdrop() || self.area_veil <= 0.0 {
+            return content.into();
+        }
         let rest = 1.0 - anim::ease_out(1.0 - self.area_veil);
         reveal(content).veil(ui::c().content.scale_alpha(rest)).into()
     }
@@ -8370,27 +8431,30 @@ impl App {
             Message::KidsSaved(Err(e)) => eprintln!("раздел «Детям» не сохранён в аккаунте: {e}"),
             Message::SkinSet(skin) => {
                 self.skin = skin;
-                ui::set_aquarium(skin == Skin::Aquarium);
+                ui::set_skin(skin);
                 self.apply_look();
                 self.save_settings();
                 return self.backdrop_load();
             }
-            Message::AquaToggle(switch) => {
+            Message::ThemeToggle(switch) => {
+                let prefs = self.themes.get_mut(self.skin);
                 match switch {
-                    AquaSwitch::Live => self.aquarium.live = !self.aquarium.live,
-                    AquaSwitch::Bubbles => self.aquarium.bubbles = !self.aquarium.bubbles,
+                    ThemeSwitch::Live => prefs.live = !prefs.live,
+                    ThemeSwitch::Particles => prefs.particles = !prefs.particles,
+                    ThemeSwitch::Reactive => prefs.reactive = !prefs.reactive,
                 }
                 self.save_settings();
                 return self.backdrop_load();
             }
-            Message::AquaSet(knob, value) => {
+            Message::ThemeSet(knob, value) => {
                 let value = value.clamp(0.0, 1.0);
+                let prefs = self.themes.get_mut(self.skin);
                 match knob {
-                    AquaKnob::Dim => self.aquarium.dim = value,
-                    AquaKnob::BackdropBlur => self.aquarium.backdrop_blur = value,
-                    AquaKnob::PanelBlur => self.aquarium.panel_blur = value,
-                    AquaKnob::PanelDensity => self.aquarium.panel_density = value,
-                    AquaKnob::GlassStrength => self.glass.strength = value,
+                    ThemeKnob::Dim => prefs.dim = value,
+                    ThemeKnob::BackdropBlur => prefs.backdrop_blur = value,
+                    ThemeKnob::PanelBlur => prefs.panel_blur = value,
+                    ThemeKnob::PanelDensity => prefs.panel_density = value,
+                    ThemeKnob::GlassStrength => self.glass.strength = value,
                 }
             }
             Message::RenderRestart => {
@@ -8668,13 +8732,17 @@ impl App {
                     // Окно создано скрытым и встаёт на прежнее место; места нет — показывается как есть.
                     if self.preview.is_none() {
                         let visible = START_VISIBLE.load(Ordering::Relaxed);
+                        if !visible {
+                            caption::set_visible(false);
+                        }
                         if !placement::restore(hwnd, visible) && visible {
                             show_window(hwnd);
                         }
                     }
                 }
                 self.media = hwnd.map(Media::new);
-                let backdrop = Task::batch([self.backdrop_load(), self.updates_start()]);
+                let vis = self.sync_visibility();
+                let backdrop = Task::batch([self.backdrop_load(), self.updates_start(), vis]);
                 // У предпросмотров значка нет: их закрывают снаружи, и он оставался бы висеть.
                 // Статуса в Discord у них тоже нет: он затёр бы статус настоящего Tune.
                 if self.preview.is_none() {
@@ -8694,7 +8762,10 @@ impl App {
             }
             // Как у Tune Client: крестик прячет окно в трей, если это не выключено в настройках.
             Message::CloseWindow => match self.hwnd.filter(|_| self.window_prefs.close_to_tray) {
-                Some(hwnd) => hide_window(hwnd),
+                Some(hwnd) => {
+                    hide_window(hwnd);
+                    return self.sync_visibility();
+                }
                 None => return self.update(Message::Quit),
             },
             Message::SpoofOpen(form) => {
@@ -8956,19 +9027,21 @@ impl App {
                 }
             }
             Message::CaptionCloseHover(hover) => self.caption_close_hover = hover,
-            Message::CaptionRefresh => {}
+            Message::CaptionRefresh => return self.sync_visibility(),
             Message::Tray(event) => match event {
                 tray::Event::Show => {
                     if let Some(hwnd) = self.hwnd {
                         show_window(hwnd);
                     }
+                    return self.sync_visibility();
                 }
                 tray::Event::Settings => {
                     if let Some(hwnd) = self.hwnd {
                         show_window(hwnd);
                     }
+                    let vis = self.sync_visibility();
                     self.settings_tab = SettingsTab::Window;
-                    return self.update(Message::Open(Section::Settings));
+                    return Task::batch([vis, self.update(Message::Open(Section::Settings))]);
                 }
                 tray::Event::Restart => {
                     restart();
@@ -9273,18 +9346,7 @@ impl App {
                 }
             }
             // Кадры обрабатывает update.
-            Message::Frame(_) => {
-                if let Some((shown, closing)) = self.splash {
-                    match closing {
-                        // Экран ушёл совсем.
-                        Some(at) if at.elapsed() >= SPLASH_FADE => self.splash = None,
-                        Some(_) => {}
-                        // Аккаунт так и не пришёл — не держим экран вечно.
-                        None if shown.elapsed() >= SPLASH_MAX => self.splash_close(),
-                        None => {}
-                    }
-                }
-            }
+            Message::Frame(_) => {}
             Message::Volume(volume) => {
                 self.volume = volume;
                 self.muted = false;
@@ -9303,13 +9365,13 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        let visible = caption::visible();
         let ticks = match &self.screen {
-            Screen::Main(_) if self.active => time::every(self.tick_interval()).map(|_| Message::Tick),
+            Screen::Main(_) if self.active && self.is_playing() => time::every(self.tick_interval()).map(|_| Message::Tick),
             _ => Subscription::none(),
         };
         // Клипу хватает 60 кадров в секунду: окно не перерисовывается на каждый кадр монитора
         // (на 240 Гц это вчетверо больше работы видеокарте, а нового кадра видео нет).
-        let ynison = if self.ynison.is_some() { time::every(YNISON_TICK).map(|_| Message::YnisonTick) } else { Subscription::none() };
         let frames = if self.ui_animating() {
             window::frames().map(Message::Frame)
         } else if self.animating() {
@@ -9319,22 +9381,25 @@ impl App {
         };
         let online = if self.offline { time::every(ONLINE_CHECK).map(|_| Message::OnlineCheck) } else { Subscription::none() };
         let sync = match &self.screen {
-            Screen::Main(_) if !self.offline && self.uid.is_some() => time::every(SYNC_EVERY).map(|_| Message::SyncTick),
+            Screen::Main(_) if !self.offline && self.uid.is_some() => time::every(if visible { SYNC_EVERY } else { SYNC_HIDDEN }).map(|_| Message::SyncTick),
             _ => Subscription::none(),
         };
-        let look = if self.look == Look::System { time::every(SYSTEM_LOOK_CHECK).map(|_| Message::SystemLookCheck) } else { Subscription::none() };
+        let look = if self.look == Look::System && visible { time::every(SYSTEM_LOOK_CHECK).map(|_| Message::SystemLookCheck) } else { Subscription::none() };
         let updates = if self.upd.auto && self.preview.is_none() { time::every(UPDATE_EVERY).map(|_| Message::UpdateCheck(false)) } else { Subscription::none() };
-        Subscription::batch([ticks, frames, online, look, sync, ynison, updates]).pipe_media()
+        Subscription::batch([ticks, frames, online, look, sync, updates]).pipe_media()
     }
 
     fn view(&self) -> Element<'_, Message> {
+        if !caption::visible() {
+            return Space::new().into();
+        }
         match &self.screen {
             Screen::Login(opened) => self.view_login(*opened),
             // Пока экран загрузки закрывает всё, страницу под ним не собираем.
             Screen::Main(_) => match self.splash_level() {
                 Some(level) if level >= 1.0 => self.view_splash(1.0),
-                Some(level) => stack![self.view_main(), self.view_splash(level)].into(),
-                None => self.view_main(),
+                Some(level) if level > 0.0 => stack![self.view_main(), self.view_splash(level)].into(),
+                _ => self.view_main(),
             },
         }
     }
@@ -9388,25 +9453,42 @@ impl App {
         if level >= 1.0 { stack![screen, self.view_caption()].into() } else { screen.into() }
     }
 
-    /// Фон темы под окном: картинка, поверх живое видео и пузыри.
+    /// Фон темы под окном: картинка, поверх живое видео, частицы и эффекты.
     fn view_backdrop(&self) -> Option<Element<'_, Message>> {
-        if self.skin != Skin::Aquarium {
+        if !self.skin.has_backdrop() {
             return None;
         }
-        let poster = image(skin::poster()).content_fit(iced::ContentFit::Cover).width(Length::Fill).height(Length::Fill);
-        // Картинку приглушаем так же, как видео: переход с неё на видео незаметен.
-        let shade = 0.1 + self.aquarium.dim * 0.85;
-        let dim = container(Space::new()).width(Length::Fill).height(Length::Fill).style(move |_| container::Style::default().background(iced::Color::from_rgba8(3, 30, 40, shade)));
+        let poster = skin::poster(self.skin)?;
+        let spec = skin::spec(self.skin);
+        let prefs = self.themes.get(self.skin);
+        let poster = image(poster).content_fit(iced::ContentFit::Cover).width(Length::Fill).height(Length::Fill);
+        // Картинку приглушаем так же, как шейдер: переход до его первого кадра незаметен.
+        let shade = 0.1 + prefs.dim * 0.85;
+        let dim_color = iced::Color { a: shade, ..spec.dim_color };
+        let dim = container(Space::new()).width(Length::Fill).height(Length::Fill).style(move |_| container::Style::default().background(dim_color));
         Some(stack![poster, dim, iced::widget::shader(self.backdrop_program()).width(Length::Fill).height(Length::Fill)].into())
     }
 
     /// Фон темы с настройками: из него же стекло панелей берёт кадр, яркость и размытие.
     fn backdrop_program(&self) -> video::Backdrop {
-        let mut backdrop = video::Backdrop::new(self.backdrop.as_ref());
-        backdrop.bright = 1.0 - self.aquarium.dim * 0.9;
-        backdrop.blur = self.aquarium.backdrop_blur * BACKDROP_BLUR_MAX;
-        if !self.aquarium.bubbles || self.lite {
-            backdrop.bubbles = 0.0;
+        let spec = skin::spec(self.skin);
+        let prefs = self.themes.get(self.skin);
+        let video = (self.skin == Skin::Aquarium).then_some(self.backdrop.as_ref()).flatten();
+        let mut backdrop = video::Backdrop::new(video, skin::backdrop_frame(self.skin));
+        backdrop.animate_video = video.is_some() && !self.backdrop_hold();
+        backdrop.bright = 1.0 - prefs.dim * 0.9;
+        backdrop.saturation = spec.saturation;
+        backdrop.contrast = spec.contrast;
+        backdrop.focus = spec.focus;
+        backdrop.vignette_center = spec.vignette_center;
+        backdrop.vignette_edge = spec.vignette_edge;
+        backdrop.blur = prefs.backdrop_blur * BACKDROP_BLUR_MAX;
+        backdrop.particles = if prefs.particles && !self.lite { spec.particles } else { video::Particles::None };
+        backdrop.eyes = spec.eyes_reactive && prefs.reactive && !self.lite;
+        if backdrop.eyes {
+            let gain = if self.normalize { self.current_track().and_then(|track| track.loudness).map_or(1.0, loudness_gain) } else { 1.0 };
+            let active_gain = if self.is_playing() && !self.muted { (self.volume * gain).max(0.05) } else { 0.0 };
+            backdrop.audio = self.player.as_ref().map(|p| (p.levels_handle(), active_gain));
         }
         backdrop
     }
@@ -9414,13 +9496,14 @@ impl App {
     /// Стекло под панелью темы: размытый кусок фона, а с Liquid Glass — и преломление.
     /// `extra` — насколько эта панель плотнее основной (плеер чуть плотнее страницы).
     fn under_glass<'a>(&self, panel: Element<'a, Message>, slot: u32, extra: f32) -> Element<'a, Message> {
-        if self.skin != Skin::Aquarium {
+        if !self.skin.has_backdrop() {
             return panel;
         }
-        let navy = iced::Color::from_rgb8(6, 46, 58);
-        let tint = iced::Color { a: (0.1 + self.aquarium.panel_density * 0.8 + extra).min(0.97), ..navy };
+        let spec = skin::spec(self.skin);
+        let prefs = self.themes.get(self.skin);
+        let tint = iced::Color { a: (0.1 + prefs.panel_density * 0.8 + extra).min(0.97), ..spec.panel_color };
         let glass = if self.glass.on { 0.2 + self.glass.strength * 0.8 } else { 0.0 };
-        let program = video::Backdrop::panel(&self.backdrop_program(), slot, video::Panel { radius: 12.0, tint, blur: self.aquarium.panel_blur * PANEL_BLUR_MAX, glass });
+        let program = video::Backdrop::panel(&self.backdrop_program(), slot, video::Panel { radius: 12.0, tint, blur: prefs.panel_blur * PANEL_BLUR_MAX, glass, glow: spec.glass_glow, sheen: spec.aero_sheen });
         stack![panel].push_under(iced::widget::shader(program).width(Length::Fill).height(Length::Fill)).into()
     }
 
@@ -9475,9 +9558,9 @@ impl App {
             Some(level) => (level * level, (0.0, LYRICS_RISE)),
             None => (rest, self.page_shift),
         };
-        let back = ui::c().content;
+        let veil = if self.skin.has_backdrop() { iced::Color::TRANSPARENT } else { ui::c().content.scale_alpha(rest) };
         // Сдвинутая страница обрезается по своему месту: на трекбар и боковую панель не заезжает.
-        let page: Element<'_, Message> = reveal(page).shift(shift.0 * rest, shift.1 * rest).veil(back.scale_alpha(rest)).clip().into();
+        let page: Element<'_, Message> = reveal(page).shift(shift.0 * rest, shift.1 * rest).veil(veil).clip().into();
         let page: Element<'_, Message> = match &self.red_alert {
             // Как у оригинала: заметная полоса над страницей, кнопка ведёт на сайт Плюса.
             Some(alert) => {
@@ -10448,7 +10531,7 @@ impl App {
     /// Синхронизирует поток подсветки клавиатуры: состояние плеера, цвет обложки и текст трека.
     fn keyboard_sync(&mut self, track: Option<&Track>, playing: bool, position: Duration) {
         let Some(handle) = &self.keyboard else { return };
-        let preview_visible = self.section == Section::Settings && self.settings_tab == SettingsTab::Keyboard;
+        let preview_visible = caption::visible() && self.section == Section::Settings && self.settings_tab == SettingsTab::Keyboard;
         handle.set_preview_visible(preview_visible);
 
         if !self.keyboard_prefs.enabled && !preview_visible {
@@ -11457,68 +11540,79 @@ impl App {
             container(line).padding(8).into()
         };
         let cards = Skin::ALL.into_iter().fold(row![].spacing(16), |cards, skin| cards.push(self.skin_card(skin)));
-        let mut body = column![column![title("Темы"), cards.wrap().vertical_spacing(16)].spacing(12)].spacing(28);
+        let mut settings = column![].spacing(28);
         if self.skin == Skin::Standard {
             let choice = |label, chosen, press| shine(button(text(label)).padding([9, 18]).style(if chosen { ui::accent } else { ui::secondary }).on_press(press), 20.0);
             let looks = Look::ALL.into_iter().fold(row![].spacing(8), |line, look| line.push(choice(look.label(), look == self.look, Message::LookSet(look))));
-            body = body.push(column![title("Цвета"), looks].spacing(12));
+            settings = settings.push(column![title("Цвета"), looks].spacing(12));
         }
-        if self.skin == Skin::Aquarium {
-            let aq = self.aquarium;
+        if self.skin.has_backdrop() {
+            let spec = skin::spec(self.skin);
+            let prefs = self.themes.get(self.skin);
             let percent = |value: f32| format!("{:.0}%", value * 100.0);
             let points = |value: f32, max: f32| if value * max < 0.5 { "Нет".to_string() } else { format!("{:.0} точек", value * max) };
-            body = body.push(column![
-                title("Aquarium"),
-                toggle("Живой фон", "Аквариум с обложки sqwore плывёт на фоне. Выключите, если не хватает мощности: останется один кадр", aq.live, Some(Message::AquaToggle(AquaSwitch::Live))),
-                toggle("Пузыри", "Медленно поднимаются по фону", aq.bubbles, Some(Message::AquaToggle(AquaSwitch::Bubbles))),
-                knob("Затемнение фона", percent(aq.dim), aq.dim, |v| Message::AquaSet(AquaKnob::Dim, v)),
-                knob("Размытие фона", points(aq.backdrop_blur, BACKDROP_BLUR_MAX), aq.backdrop_blur, |v| Message::AquaSet(AquaKnob::BackdropBlur, v)),
-                knob("Размытие панелей", points(aq.panel_blur, PANEL_BLUR_MAX), aq.panel_blur, |v| Message::AquaSet(AquaKnob::PanelBlur, v)),
-                knob("Плотность панелей", percent(aq.panel_density), aq.panel_density, |v| Message::AquaSet(AquaKnob::PanelDensity, v)),
-            ].spacing(8));
-        }
-        // Стеклу нужен фон за панелями, у стандартной темы его нет.
-        if self.skin == Skin::Aquarium {
+            let mut section = column![title(self.skin.label())].spacing(8);
+            if spec.has_live_video {
+                section = section.push(toggle("Живой фон", "Аквариум с обложки sqwore плывёт на фоне. Выключите, если не хватает мощности: останется один кадр", prefs.live, Some(Message::ThemeToggle(ThemeSwitch::Live))));
+            }
+            if !matches!(spec.particles, video::Particles::None) {
+                section = section.push(toggle(spec.particles_label, spec.particles_about, prefs.particles, Some(Message::ThemeToggle(ThemeSwitch::Particles))));
+            }
+            if spec.eyes_reactive {
+                section = section.push(toggle("Глаза под музыку", "Глаза Сакуи и луна вспыхивают и дышат в такт музыке", prefs.reactive, Some(Message::ThemeToggle(ThemeSwitch::Reactive))));
+            }
+            section = section
+                .push(knob("Затемнение фона", percent(prefs.dim), prefs.dim, |v| Message::ThemeSet(ThemeKnob::Dim, v)))
+                .push(knob("Размытие фона", points(prefs.backdrop_blur, BACKDROP_BLUR_MAX), prefs.backdrop_blur, |v| Message::ThemeSet(ThemeKnob::BackdropBlur, v)))
+                .push(knob("Размытие панелей", points(prefs.panel_blur, PANEL_BLUR_MAX), prefs.panel_blur, |v| Message::ThemeSet(ThemeKnob::PanelBlur, v)))
+                .push(knob("Плотность панелей", percent(prefs.panel_density), prefs.panel_density, |v| Message::ThemeSet(ThemeKnob::PanelDensity, v)));
+            settings = settings.push(section);
+
             let mut glass = column![
                 title("Liquid Glass"),
                 toggle("Liquid Glass", "Панели как стекло Apple: края преломляют фон, цвета на кромке расслаиваются, сверху блик", self.glass.on, Some(Message::GlassToggle)),
             ]
             .spacing(8);
             if self.glass.on {
-                glass = glass.push(knob("Сила преломления", format!("{:.0}%", self.glass.strength * 100.0), self.glass.strength, |v| Message::AquaSet(AquaKnob::GlassStrength, v)));
+                glass = glass.push(knob("Сила преломления", format!("{:.0}%", self.glass.strength * 100.0), self.glass.strength, |v| Message::ThemeSet(ThemeKnob::GlassStrength, v)));
             }
-            body = body.push(glass);
+            settings = settings.push(glass);
         }
+        let body = column![
+            column![title("Темы"), cards.wrap().vertical_spacing(16)].spacing(12).width(Length::Fill),
+            container(settings).max_width(760),
+        ]
+        .spacing(28)
+        .width(Length::Fill);
         let head = text("Кастомизация").size(36).font(ui::font_headline()).color(ui::c().text);
-        let scroll = ui::scroll(container(body).max_width(760).padding(Padding::ZERO.right(20))).id(LIST).on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset().y)).width(Length::Fill).height(Length::Fill);
+        let scroll = ui::scroll(container(body).width(Length::Fill).padding(Padding::ZERO.right(20))).id(LIST).on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset().y)).width(Length::Fill).height(Length::Fill);
         column![head, scroll].spacing(24).height(Length::Fill).into()
     }
 
     /// Карточка темы: уменьшенное окно Tune в её цветах, название и описание.
     fn skin_card(&self, skin: Skin) -> Element<'_, Message> {
-        let colors = match skin {
-            Skin::Standard => &ui::DARK,
-            Skin::Aquarium => &ui::AQUARIUM,
-        };
+        let colors = ui::palette(skin);
+        let spec = skin::spec(skin);
         let (width, height) = (300.0, 188.0);
-        let back: Element<'_, Message> = match skin {
-            Skin::Standard => container(Space::new()).width(Length::Fill).height(Length::Fill).style(move |_| container::Style::default().background(colors.base).border(iced::border::rounded(10))).into(),
-            Skin::Aquarium => stack![
-                image(skin::poster()).content_fit(iced::ContentFit::Cover).width(Length::Fill).height(Length::Fill).border_radius(10),
-                container(Space::new()).width(Length::Fill).height(Length::Fill).style(|_| container::Style::default().background(iced::Color::from_rgba8(3, 30, 40, 0.35)).border(iced::border::rounded(10))),
-            ]
-            .into(),
+        let back: Element<'_, Message> = match skin::preview(skin) {
+            None => container(Space::new()).width(Length::Fill).height(Length::Fill).style(move |_| container::Style::default().background(colors.base).border(iced::border::rounded(10))).into(),
+            Some(poster) => {
+                let dim = iced::Color { a: 0.35, ..spec.dim_color };
+                stack![
+                    image(poster).content_fit(iced::ContentFit::Cover).width(Length::Fill).height(Length::Fill).border_radius(10),
+                    container(Space::new()).width(Length::Fill).height(Length::Fill).style(move |_| container::Style::default().background(dim).border(iced::border::rounded(10))),
+                ]
+                .into()
+            }
         };
-        let panel_fill = match skin {
-            Skin::Standard => colors.content,
-            Skin::Aquarium => iced::Color::from_rgba8(6, 46, 58, 0.55),
+        let panel_fill = if skin.has_backdrop() {
+            iced::Color { a: spec.panel_preview_alpha, ..spec.panel_color }
+        } else {
+            colors.content
         };
         let line = move |w: f32, tint: iced::Color| container(Space::new()).width(w).height(5).style(move |_| container::Style::default().background(tint).border(iced::border::rounded(3)));
         let rows = (0..4).fold(column![].spacing(9), |rows, i| rows.push(row![container(Space::new()).width(16).height(16).style(move |_| container::Style::default().background(colors.tile).border(iced::border::rounded(3))), column![line(90.0 - i as f32 * 12.0, colors.text.scale_alpha(0.8)), line(56.0, colors.muted)].spacing(4)].spacing(8).align_y(Alignment::Center)));
-        let edge = match skin {
-            Skin::Standard => colors.control,
-            Skin::Aquarium => iced::Color { r: 220.0 / 255.0, g: 1.0, b: 250.0 / 255.0, a: 0.25 },
-        };
+        let edge = ui::rim(skin);
         let panel = move |content: Element<'static, Message>| container(content).padding(10).style(move |_| container::Style::default().background(panel_fill).border(iced::Border { color: edge, width: 1.0, radius: 7.0.into() }));
         let side = column![line(34.0, colors.accent), line(42.0, colors.text.scale_alpha(0.7)), line(36.0, colors.text.scale_alpha(0.7)), line(40.0, colors.text.scale_alpha(0.7))].spacing(10).padding([12, 10]).width(62);
         let play = container(Space::new()).width(14).height(14).style(move |_| container::Style::default().background(colors.accent).border(iced::border::rounded(7)));
@@ -11526,10 +11620,6 @@ impl App {
         let mock = column![row![side, panel(rows.into()).width(Length::Fill).height(Length::Fill)].height(Length::Fill), bar].spacing(6).padding(Padding::ZERO.right(8).bottom(8).top(8));
         let preview = container(stack![back, mock]).width(width).height(height);
         let chosen = self.skin == skin;
-        let about = match skin {
-            Skin::Standard => "Как в Яндекс Музыке: тёмная, светлая или как в системе",
-            Skin::Aquarium => "Живой аквариум с обложки sqwore, бирюзовое стекло и пузыри",
-        };
         let mut name = row![text(skin.label()).font(ui::font_medium()).color(ui::c().text)].spacing(8).align_y(Alignment::Center);
         if chosen {
             name = name.push(container(text("Выбрана").size(12).color(ui::c().on_accent)).padding([1, 8]).style(|_| container::Style::default().background(ui::c().accent).border(iced::border::rounded(8))));
@@ -11537,7 +11627,7 @@ impl App {
         let card = column![
             container(preview).padding(3).style(move |_| container::Style::default().border(iced::Border { color: if chosen { ui::c().accent } else { iced::Color::TRANSPARENT }, width: 2.0, radius: 13.0.into() })),
             name,
-            text(about).size(13).color(ui::c().muted).width(width),
+            text(spec.about).size(13).color(ui::c().muted).width(width),
         ]
         .spacing(8);
         glow(button(card).padding(6).style(ui::card).on_press(Message::SkinSet(skin)), 14.0)
@@ -13262,10 +13352,21 @@ fn page_section(page: &str) -> Section {
     }
 }
 
+fn trim_working_set() {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    extern "system" {
+        fn SetProcessWorkingSetSize(hProcess: *mut std::ffi::c_void, dwMinimumWorkingSetSize: usize, dwMaximumWorkingSetSize: usize) -> i32;
+    }
+    // SAFETY: текущий процесс, `usize::MAX` просит Windows выгрузить неактивные страницы в файл подкачки.
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
+}
+
 fn hide_window(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
     // SAFETY: своё окно; вернёт его клик по значку в трее.
     unsafe { ShowWindow(hwnd as windows_sys::Win32::Foundation::HWND, SW_HIDE) };
+    caption::set_visible(false);
+    trim_working_set();
 }
 
 /// Флаг автозапуска: Tune стартует спрятанным в трей.
@@ -13347,6 +13448,7 @@ fn show_window(hwnd: isize) {
         }
         SetForegroundWindow(hwnd);
     }
+    caption::set_visible(true);
 }
 
 /// Множитель громкости, который приводит трек к `LOUDNESS_TARGET` по его R128.
@@ -13762,7 +13864,7 @@ impl PipeMedia for Subscription<Message> {
             Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, .. }) if status == event::Status::Ignored => hotkey(&key, physical_key, modifiers),
             _ => None,
         });
-        Subscription::batch([self, back, Subscription::run(media::events).map(Message::Media), Subscription::run(pipe::links).map(Message::LinkFromOutside), Subscription::run(tray::events).map(Message::Tray), Subscription::run(caption::events).map(|()| Message::CaptionRefresh)])
+        Subscription::batch([self, back, Subscription::run(media::events).map(Message::Media), Subscription::run(pipe::links).map(Message::LinkFromOutside), Subscription::run(tray::events).map(Message::Tray), Subscription::run(caption::events).map(|()| Message::CaptionRefresh), Subscription::run(ynison::events).map(|()| Message::YnisonTick)])
     }
 }
 

@@ -5,11 +5,13 @@
 //! Связь живёт в своём потоке: окно только кладёт исходящие сообщения в канал и забирает
 //! пришедшие состояния на каждом такте.
 
+use iced::futures::channel::mpsc::{self as async_mpsc, UnboundedReceiver, UnboundedSender};
+use iced::futures::stream::{self, Stream, StreamExt};
 use serde_json::{json, Value};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::stream::MaybeTlsStream;
@@ -88,6 +90,30 @@ pub struct Local {
     pub progress: Duration,
     pub duration: Duration,
     pub speed: f32,
+}
+
+type WakeChannel = (UnboundedSender<()>, Mutex<Option<UnboundedReceiver<()>>>);
+static WAKE: OnceLock<WakeChannel> = OnceLock::new();
+
+fn wake_channel() -> &'static WakeChannel {
+    WAKE.get_or_init(|| {
+        let (tx, rx) = async_mpsc::unbounded();
+        (tx, Mutex::new(Some(rx)))
+    })
+}
+
+fn wake() {
+    if let Some((tx, _)) = WAKE.get() {
+        let _ = tx.unbounded_send(());
+    }
+}
+
+/// Уведомления от потока Ynison: пришло состояние от другого устройства или сменилась связь.
+pub fn events() -> impl Stream<Item = ()> {
+    match wake_channel().1.lock().unwrap().take() {
+        Some(rx) => rx.left_stream(),
+        None => stream::pending().right_stream(),
+    }
 }
 
 pub struct Ynison {
@@ -180,12 +206,14 @@ impl Worker {
                     inbox.connected = false;
                     inbox.error = Some(message);
                     drop(inbox);
+                    wake();
                     let wait = go_away.unwrap_or(Duration::from_secs(RETRY[tries.min(RETRY.len() - 1)]));
                     tries += 1;
                     wait
                 }
             };
             self.inbox.lock().unwrap().connected = false;
+            wake();
             // Ждём частями, чтобы закрытие программы не висело на паузе.
             let until = Instant::now() + wait;
             while Instant::now() < until && !self.stop.load(Ordering::SeqCst) {
@@ -289,6 +317,8 @@ impl Worker {
         inbox.connected = true;
         inbox.error = None;
         inbox.states.push(state);
+        drop(inbox);
+        wake();
         Ok(())
     }
 }

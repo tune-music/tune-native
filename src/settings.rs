@@ -37,36 +37,78 @@ impl Look {
 }
 
 /// Тема Tune поверх оформления: своя палитра и фон.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Skin {
-    Standard,
-    Aquarium,
+    Standard = 0,
+    Aquarium = 1,
+    EverythingWillFreeze = 2,
+    FrutigerAero = 3,
+    KokouNoSousei = 4,
+    NightOfKnights = 5,
 }
 
 impl Skin {
-    pub const ALL: [Skin; 2] = [Skin::Standard, Skin::Aquarium];
+    pub const ALL: [Skin; 6] = [
+        Skin::Standard,
+        Skin::Aquarium,
+        Skin::EverythingWillFreeze,
+        Skin::FrutigerAero,
+        Skin::KokouNoSousei,
+        Skin::NightOfKnights,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Skin::Standard => "Стандартная",
             Skin::Aquarium => "Aquarium",
+            Skin::EverythingWillFreeze => "EVERYTHING WILL FREEZE",
+            Skin::FrutigerAero => "Frutiger Aero",
+            Skin::KokouNoSousei => "Kokou no Sousei",
+            Skin::NightOfKnights => "Night of Knights",
         }
     }
 
-    fn code(self) -> &'static str {
+    pub fn code(self) -> &'static str {
         match self {
             Skin::Standard => "standard",
             Skin::Aquarium => "aquarium",
+            Skin::EverythingWillFreeze => "everything-will-freeze",
+            Skin::FrutigerAero => "frutiger-aero",
+            Skin::KokouNoSousei => "kokou-no-sousei",
+            Skin::NightOfKnights => "night-of-knights",
+        }
+    }
+
+    pub fn has_backdrop(self) -> bool {
+        self != Skin::Standard
+    }
+
+    pub fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Skin::Aquarium,
+            2 => Skin::EverythingWillFreeze,
+            3 => Skin::FrutigerAero,
+            4 => Skin::KokouNoSousei,
+            5 => Skin::NightOfKnights,
+            _ => Skin::Standard,
         }
     }
 }
 
-/// Настройки темы Aquarium. Ползунки — доли от 0 до 1, в точки и яркость их переводит окно.
+/// Настройки темы с фоном. Ползунки — доли от 0 до 1, в точки и яркость их переводит окно.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AquariumPrefs {
-    /// Видео плывёт; выключено — стоит один кадр.
+pub struct ThemePrefs {
+    /// Видео плывёт (Aquarium); выключено — стоит один кадр.
     pub live: bool,
-    pub bubbles: bool,
+    /// Частицы темы: пузыри или лепестки.
+    pub particles: bool,
+    /// Глаза реагируют на музыку (Night of Knights).
+    pub reactive: bool,
     /// Затемнение фона под текст.
     pub dim: f32,
     pub backdrop_blur: f32,
@@ -75,9 +117,58 @@ pub struct AquariumPrefs {
     pub panel_density: f32,
 }
 
-impl Default for AquariumPrefs {
+impl ThemePrefs {
+    pub fn default_for(skin: Skin) -> Self {
+        match skin {
+            Skin::Standard | Skin::Aquarium => ThemePrefs { live: true, particles: true, reactive: false, dim: 0.42, backdrop_blur: 0.0, panel_blur: 0.40, panel_density: 0.45 },
+            Skin::EverythingWillFreeze => ThemePrefs { live: false, particles: false, reactive: false, dim: 0.44, backdrop_blur: 0.0, panel_blur: 0.28, panel_density: 0.55 },
+            Skin::FrutigerAero => ThemePrefs { live: false, particles: true, reactive: false, dim: 0.16, backdrop_blur: 0.0, panel_blur: 0.35, panel_density: 0.30 },
+            Skin::KokouNoSousei => ThemePrefs { live: false, particles: false, reactive: false, dim: 0.22, backdrop_blur: 0.0, panel_blur: 0.25, panel_density: 0.30 },
+            Skin::NightOfKnights => ThemePrefs { live: false, particles: true, reactive: true, dim: 0.34, backdrop_blur: 0.0, panel_blur: 0.35, panel_density: 0.40 },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkinPrefs {
+    pub aquarium: ThemePrefs,
+    pub freeze: ThemePrefs,
+    pub aero: ThemePrefs,
+    pub kokou: ThemePrefs,
+    pub knights: ThemePrefs,
+}
+
+impl Default for SkinPrefs {
     fn default() -> Self {
-        AquariumPrefs { live: true, bubbles: true, dim: 0.42, backdrop_blur: 0.0, panel_blur: 0.4, panel_density: 0.45 }
+        Self {
+            aquarium: ThemePrefs::default_for(Skin::Aquarium),
+            freeze: ThemePrefs::default_for(Skin::EverythingWillFreeze),
+            aero: ThemePrefs::default_for(Skin::FrutigerAero),
+            kokou: ThemePrefs::default_for(Skin::KokouNoSousei),
+            knights: ThemePrefs::default_for(Skin::NightOfKnights),
+        }
+    }
+}
+
+impl SkinPrefs {
+    pub fn get(&self, skin: Skin) -> ThemePrefs {
+        match skin {
+            Skin::Standard | Skin::Aquarium => self.aquarium,
+            Skin::EverythingWillFreeze => self.freeze,
+            Skin::FrutigerAero => self.aero,
+            Skin::KokouNoSousei => self.kokou,
+            Skin::NightOfKnights => self.knights,
+        }
+    }
+
+    pub fn get_mut(&mut self, skin: Skin) -> &mut ThemePrefs {
+        match skin {
+            Skin::Standard | Skin::Aquarium => &mut self.aquarium,
+            Skin::EverythingWillFreeze => &mut self.freeze,
+            Skin::FrutigerAero => &mut self.aero,
+            Skin::KokouNoSousei => &mut self.kokou,
+            Skin::NightOfKnights => &mut self.knights,
+        }
     }
 }
 
@@ -202,7 +293,7 @@ pub struct Settings {
     pub speed: f32,
     pub look: Look,
     pub skin: Skin,
-    pub aquarium: AquariumPrefs,
+    pub themes: SkinPrefs,
     pub glass: GlassPrefs,
     /// После запуска в плеере трек и очередь, что играли при выходе. Хранятся у Tune,
     /// а не на сервере: Ynison у части аккаунтов их не отдаёт.
@@ -333,17 +424,7 @@ fn parse(v: &Value) -> Settings {
         speed: v["speed"].as_f64().map(|x| ((x * 100.0).round() / 100.0) as f32).filter(|x| (SPEED_MIN..=SPEED_MAX).contains(x)).unwrap_or(1.0),
         look: Look::ALL.into_iter().find(|look| v["theme"].as_str() == Some(look.code())).unwrap_or(Look::Dark),
         skin: Skin::ALL.into_iter().find(|skin| v["skin"].as_str() == Some(skin.code())).unwrap_or(Skin::Standard),
-        aquarium: {
-            let (aq, d) = (&v["aquarium"], AquariumPrefs::default());
-            AquariumPrefs {
-                live: aq["live"].as_bool().or(v["liveBackdrop"].as_bool()).unwrap_or(true),
-                bubbles: aq["bubbles"].as_bool().unwrap_or(true),
-                dim: unit(&aq["dim"], d.dim),
-                backdrop_blur: unit(&aq["backdropBlur"], d.backdrop_blur),
-                panel_blur: unit(&aq["panelBlur"], d.panel_blur),
-                panel_density: unit(&aq["panelDensity"], d.panel_density),
-            }
-        },
+        themes: parse_themes(v),
         glass: GlassPrefs { on: v["liquidGlass"]["on"].as_bool().unwrap_or(false), strength: unit(&v["liquidGlass"]["strength"], GlassPrefs::default().strength) },
         keep_track: v["keepTrack"].as_bool().unwrap_or(true),
         uncensor: v["uncensor"].as_bool().unwrap_or(true),
@@ -385,6 +466,44 @@ fn parse(v: &Value) -> Settings {
             }
         },
     }
+}
+
+fn parse_theme(v: &Value, skin: Skin) -> ThemePrefs {
+    let d = ThemePrefs::default_for(skin);
+    ThemePrefs {
+        live: d.live,
+        particles: v["particles"].as_bool().unwrap_or(d.particles),
+        reactive: v["reactive"].as_bool().unwrap_or(d.reactive),
+        dim: unit(&v["dim"], d.dim),
+        backdrop_blur: unit(&v["backdropBlur"], d.backdrop_blur),
+        panel_blur: unit(&v["panelBlur"], d.panel_blur),
+        panel_density: unit(&v["panelDensity"], d.panel_density),
+    }
+}
+
+fn parse_themes(v: &Value) -> SkinPrefs {
+    let aq = &v["aquarium"];
+    let aq_d = ThemePrefs::default_for(Skin::Aquarium);
+    let t = &v["themes"];
+    SkinPrefs {
+        aquarium: ThemePrefs {
+            live: aq["live"].as_bool().or(v["liveBackdrop"].as_bool()).unwrap_or(aq_d.live),
+            particles: aq["bubbles"].as_bool().or(aq["particles"].as_bool()).unwrap_or(aq_d.particles),
+            reactive: aq_d.reactive,
+            dim: unit(&aq["dim"], aq_d.dim),
+            backdrop_blur: unit(&aq["backdropBlur"], aq_d.backdrop_blur),
+            panel_blur: unit(&aq["panelBlur"], aq_d.panel_blur),
+            panel_density: unit(&aq["panelDensity"], aq_d.panel_density),
+        },
+        freeze: parse_theme(&t[Skin::EverythingWillFreeze.code()], Skin::EverythingWillFreeze),
+        aero: parse_theme(&t[Skin::FrutigerAero.code()], Skin::FrutigerAero),
+        kokou: parse_theme(&t[Skin::KokouNoSousei.code()], Skin::KokouNoSousei),
+        knights: parse_theme(&t[Skin::NightOfKnights.code()], Skin::NightOfKnights),
+    }
+}
+
+fn theme_json(p: ThemePrefs) -> Value {
+    json!({ "particles": p.particles, "reactive": p.reactive, "dim": p.dim, "backdropBlur": p.backdrop_blur, "panelBlur": p.panel_blur, "panelDensity": p.panel_density })
 }
 
 fn parse_eq(v: &Value) -> EqSettings {
@@ -430,7 +549,14 @@ pub fn save(settings: Settings) {
     let window = json!({ "autostart": w.autostart, "startMinimized": w.start_minimized, "closeToTray": w.close_to_tray, "trackInTitle": w.track_title, "trackInTaskbar": w.track_taskbar, "yandexLinks": w.yandex_links, "render": w.render.code() });
     let s8 = settings.eight_d;
     let eight_d = json!({ "enabled": s8.enabled, "mode": s8.mode.code(), "period": s8.period, "smoothness": s8.smoothness, "depth": s8.depth, "sensitivity": s8.sensitivity });
-    let value = json!({ "volume": settings.volume, "muted": settings.muted, "repeat": repeat, "shuffle": settings.shuffle, "quality": settings.quality.code(), "wave": settings.wave, "equalizer": equalizer, "crossfade": settings.crossfade, "normalize": settings.normalize, "lite": settings.lite, "kids": settings.kids, "books": settings.books, "concerts": settings.concerts, "words": settings.words, "wheel": settings.wheel, "speed": settings.speed, "theme": settings.look.code(), "skin": settings.skin.code(), "aquarium": { "live": settings.aquarium.live, "bubbles": settings.aquarium.bubbles, "dim": settings.aquarium.dim, "backdropBlur": settings.aquarium.backdrop_blur, "panelBlur": settings.aquarium.panel_blur, "panelDensity": settings.aquarium.panel_density }, "liquidGlass": { "on": settings.glass.on, "strength": settings.glass.strength }, "keepTrack": settings.keep_track, "uncensor": settings.uncensor, "catalog": settings.catalog, "ownInWave": settings.own_in_wave, "restoredInWave": settings.restored_in_wave, "window": window, "volumeWheel": settings.volume_wheel, "volumeStep": settings.volume_step, "speedControl": settings.speed_control, "speedStep": settings.speed_step, "pitchWithSpeed": settings.pitch, "reverb": settings.reverb, "eightD": eight_d, "lyrics": lyrics, "lyricsSize": settings.lyrics_size });
+    let aq = settings.themes.aquarium;
+    let themes = json!({
+        Skin::EverythingWillFreeze.code(): theme_json(settings.themes.freeze),
+        Skin::FrutigerAero.code(): theme_json(settings.themes.aero),
+        Skin::KokouNoSousei.code(): theme_json(settings.themes.kokou),
+        Skin::NightOfKnights.code(): theme_json(settings.themes.knights),
+    });
+    let value = json!({ "volume": settings.volume, "muted": settings.muted, "repeat": repeat, "shuffle": settings.shuffle, "quality": settings.quality.code(), "wave": settings.wave, "equalizer": equalizer, "crossfade": settings.crossfade, "normalize": settings.normalize, "lite": settings.lite, "kids": settings.kids, "books": settings.books, "concerts": settings.concerts, "words": settings.words, "wheel": settings.wheel, "speed": settings.speed, "theme": settings.look.code(), "skin": settings.skin.code(), "aquarium": { "live": aq.live, "bubbles": aq.particles, "dim": aq.dim, "backdropBlur": aq.backdrop_blur, "panelBlur": aq.panel_blur, "panelDensity": aq.panel_density }, "themes": themes, "liquidGlass": { "on": settings.glass.on, "strength": settings.glass.strength }, "keepTrack": settings.keep_track, "uncensor": settings.uncensor, "catalog": settings.catalog, "ownInWave": settings.own_in_wave, "restoredInWave": settings.restored_in_wave, "window": window, "volumeWheel": settings.volume_wheel, "volumeStep": settings.volume_step, "speedControl": settings.speed_control, "speedStep": settings.speed_step, "pitchWithSpeed": settings.pitch, "reverb": settings.reverb, "eightD": eight_d, "lyrics": lyrics, "lyricsSize": settings.lyrics_size });
     let dir = api::data_dir();
     if fs::create_dir_all(&dir).is_ok() {
         let _ = fs::write(dir.join("settings.json"), value.to_string());
@@ -444,9 +570,9 @@ mod tests {
     #[test]
     fn reads_saved_and_broken_values() {
         let saved = parse(&json!({ "volume": 0.25, "muted": true, "repeat": "one", "shuffle": true, "quality": "lossless", "normalize": true }));
-        assert_eq!(saved, Settings { volume: 0.25, muted: true, repeat: Repeat::One, shuffle: true, wave: [0; 4], quality: Quality::Lossless, eq: EqSettings::default(), crossfade: true, normalize: true, lite: false, kids: true, books: true, concerts: true, words: true, wheel: true, speed: 1.0, look: Look::Dark, skin: Skin::Standard, aquarium: AquariumPrefs::default(), glass: GlassPrefs::default(), keep_track: true, uncensor: true, catalog: true, own_in_wave: true, restored_in_wave: true, window: WindowPrefs::default(), volume_wheel: true, volume_step: 5, speed_control: false, speed_step: 0.25, pitch: false, reverb: 0, eight_d: EightDSettings::default(), lyrics: crate::lyrics::Sources::default(), lyrics_size: 26 });
+        assert_eq!(saved, Settings { volume: 0.25, muted: true, repeat: Repeat::One, shuffle: true, wave: [0; 4], quality: Quality::Lossless, eq: EqSettings::default(), crossfade: true, normalize: true, lite: false, kids: true, books: true, concerts: true, words: true, wheel: true, speed: 1.0, look: Look::Dark, skin: Skin::Standard, themes: SkinPrefs::default(), glass: GlassPrefs::default(), keep_track: true, uncensor: true, catalog: true, own_in_wave: true, restored_in_wave: true, window: WindowPrefs::default(), volume_wheel: true, volume_step: 5, speed_control: false, speed_step: 0.25, pitch: false, reverb: 0, eight_d: EightDSettings::default(), lyrics: crate::lyrics::Sources::default(), lyrics_size: 26 });
         let empty = parse(&Value::Null);
-        assert_eq!(empty, Settings { volume: 0.8, muted: false, repeat: Repeat::Off, shuffle: false, wave: [0; 4], quality: Quality::Normal, eq: EqSettings::default(), crossfade: true, normalize: false, lite: false, kids: true, books: true, concerts: true, words: true, wheel: true, speed: 1.0, look: Look::Dark, skin: Skin::Standard, aquarium: AquariumPrefs::default(), glass: GlassPrefs::default(), keep_track: true, uncensor: true, catalog: true, own_in_wave: true, restored_in_wave: true, window: WindowPrefs::default(), volume_wheel: true, volume_step: 5, speed_control: false, speed_step: 0.25, pitch: false, reverb: 0, eight_d: EightDSettings::default(), lyrics: crate::lyrics::Sources::default(), lyrics_size: 26 });
+        assert_eq!(empty, Settings { volume: 0.8, muted: false, repeat: Repeat::Off, shuffle: false, wave: [0; 4], quality: Quality::Normal, eq: EqSettings::default(), crossfade: true, normalize: false, lite: false, kids: true, books: true, concerts: true, words: true, wheel: true, speed: 1.0, look: Look::Dark, skin: Skin::Standard, themes: SkinPrefs::default(), glass: GlassPrefs::default(), keep_track: true, uncensor: true, catalog: true, own_in_wave: true, restored_in_wave: true, window: WindowPrefs::default(), volume_wheel: true, volume_step: 5, speed_control: false, speed_step: 0.25, pitch: false, reverb: 0, eight_d: EightDSettings::default(), lyrics: crate::lyrics::Sources::default(), lyrics_size: 26 });
         assert!(!parse(&json!({ "catalog": false })).catalog);
         let eight_d = parse(&json!({ "eightD": { "enabled": true, "mode": "beats", "period": 12.0, "smoothness": 0.4, "depth": 0.9, "sensitivity": 0.8 } })).eight_d;
         assert_eq!(eight_d, EightDSettings { enabled: true, mode: EightDMode::Beats, period: 12.0, smoothness: 0.4, depth: 0.9, sensitivity: 0.8 });
@@ -467,5 +593,15 @@ mod tests {
         let eq = parse(&json!({ "equalizer": { "enabled": true, "preset": 14, "preamp": 9, "gains": [40, -3.5] } })).eq;
         assert_eq!((eq.enabled, eq.preset, eq.preamp, eq.gains[0], eq.gains[1], eq.gains[2]), (true, 14, 1.5, 12.0, -3.5, 0.0));
         assert_eq!(parse(&json!({ "volume": 7 })).volume, 1.0);
+        for skin in Skin::ALL {
+            assert_eq!(parse(&json!({ "skin": skin.code() })).skin, skin);
+            assert_eq!(Skin::from_u8(skin.to_u8()), skin);
+        }
+        let legacy_aq = parse(&json!({ "aquarium": { "live": false, "bubbles": false, "dim": 0.7, "panelDensity": 0.8 } })).themes.aquarium;
+        assert_eq!((legacy_aq.live, legacy_aq.particles, legacy_aq.dim, legacy_aq.panel_density), (false, false, 0.7, 0.8));
+        let nok = parse(&json!({ "skin": "night-of-knights", "themes": { "night-of-knights": { "particles": false, "reactive": false, "dim": 0.5, "backdropBlur": 0.2, "panelBlur": 0.6, "panelDensity": 0.7 } } }));
+        assert_eq!(nok.skin, Skin::NightOfKnights);
+        assert_eq!(nok.themes.knights, ThemePrefs { live: false, particles: false, reactive: false, dim: 0.5, backdrop_blur: 0.2, panel_blur: 0.6, panel_density: 0.7 });
+        assert_eq!(nok.themes.aero, ThemePrefs::default_for(Skin::FrutigerAero));
     }
 }

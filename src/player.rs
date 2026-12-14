@@ -268,6 +268,8 @@ pub struct Player {
     device_lost: Sender<()>,
     levels: Arc<[AtomicU32; 3]>,
     spectrum: Arc<[AtomicU32; SPECTRUM_BANDS]>,
+    want_levels: Arc<AtomicBool>,
+    want_spectrum: Arc<AtomicBool>,
 }
 
 /// Число частотных полос для 16-полосного анализатора спектра (клавиатурный эквалайзер).
@@ -485,6 +487,8 @@ struct Relay {
     source: Arc<Mutex<(MixerSource, Bands, Spectrum)>>,
     channels: ChannelCount,
     rate: SampleRate,
+    want_levels: Arc<AtomicBool>,
+    want_spectrum: Arc<AtomicBool>,
 }
 
 impl Iterator for Relay {
@@ -495,8 +499,12 @@ impl Iterator for Relay {
         let (source, bands, spectrum) = &mut *output;
         // Пустой микшер кончается, а устройство выкинуло бы его навсегда: вместо конца тишина.
         let sample = source.next().unwrap_or(0.0);
-        bands.push(sample);
-        spectrum.push(sample);
+        if self.want_levels.load(Ordering::Relaxed) {
+            bands.push(sample);
+        }
+        if self.want_spectrum.load(Ordering::Relaxed) {
+            spectrum.push(sample);
+        }
         Some(sample)
     }
 }
@@ -728,7 +736,9 @@ impl Player {
         let (mixer, source) = rodio::mixer::mixer(channels, rate);
         let levels: Arc<[AtomicU32; 3]> = Arc::default();
         let spectrum: Arc<[AtomicU32; SPECTRUM_BANDS]> = Arc::default();
-        let relay = Relay { source: Arc::new(Mutex::new((source, Bands::new(channels, rate, levels.clone()), Spectrum::new(channels, rate, spectrum.clone())))), channels, rate };
+        let want_levels: Arc<AtomicBool> = Arc::default();
+        let want_spectrum: Arc<AtomicBool> = Arc::default();
+        let relay = Relay { source: Arc::new(Mutex::new((source, Bands::new(channels, rate, levels.clone()), Spectrum::new(channels, rate, spectrum.clone())))), channels, rate, want_levels: want_levels.clone(), want_spectrum: want_spectrum.clone() };
         device.mixer().add(relay.clone());
         let outputs = [rodio::Player::connect_new(&mixer), rodio::Player::connect_new(&mixer)];
         let slot = Arc::new(Mutex::new(Some(SendDevice(device))));
@@ -754,6 +764,8 @@ impl Player {
             device_lost: signal,
             levels,
             spectrum,
+            want_levels,
+            want_spectrum,
         })
     }
 
@@ -940,8 +952,17 @@ impl Player {
         std::array::from_fn(|band| f32::from_bits(self.levels[band].load(Ordering::Relaxed)))
     }
 
+    pub fn levels_handle(&self) -> Arc<[AtomicU32; 3]> {
+        self.levels.clone()
+    }
+
     pub fn spectrum_handle(&self) -> Arc<[AtomicU32; SPECTRUM_BANDS]> {
         self.spectrum.clone()
+    }
+
+    pub fn set_analysis(&self, levels: bool, spectrum: bool) {
+        self.want_levels.store(levels, Ordering::Relaxed);
+        self.want_spectrum.store(spectrum, Ordering::Relaxed);
     }
 
     pub fn hold_next(&self, hold: bool) {

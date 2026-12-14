@@ -77,7 +77,7 @@ impl App {
     }
 
     /// Отправляет наше состояние, если оно заметно изменилось.
-    fn ynison_push(&mut self) -> Task<Message> {
+    pub(crate) fn ynison_push(&mut self) -> Task<Message> {
         let local = self.ynison_local();
         let here = self.ynison_here();
         let Some(y) = self.ynison.as_ref() else { return Task::none() };

@@ -500,13 +500,13 @@ fn run_worker(
 
     loop {
         let active_loop = prefs.enabled || preview_visible;
-        let wait = if active_loop {
-            Duration::from_millis(33)
+        let first = if active_loop {
+            rx.recv_timeout(Duration::from_millis(33))
+        } else if probe_inflight || sig_inflight {
+            rx.recv_timeout(Duration::from_millis(200))
         } else {
-            Duration::from_millis(200)
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
-
-        let first = rx.recv_timeout(wait);
         let mut disconnect_backend = false;
         let mut quit = false;
 

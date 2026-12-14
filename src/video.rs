@@ -7,9 +7,9 @@
 //! открывается в браузере.
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::widget::shader::{self, Viewport};
 use iced::{mouse, wgpu, Rectangle};
@@ -454,7 +454,12 @@ fn run(inner: &Inner) {
             let (lock, signal) = &inner.wake;
             let mut woken = lock.lock().unwrap();
             if !*woken {
-                woken = signal.wait_timeout(woken, Duration::from_millis(100)).unwrap().0;
+                if inner.backdrop && asleep && inner.hold.load(Ordering::Relaxed) {
+                    woken = signal.wait(woken).unwrap();
+                } else {
+                    let wait = if inner.backdrop && asleep { Duration::from_millis(500) } else { Duration::from_millis(100) };
+                    woken = signal.wait_timeout(woken, wait).unwrap().0;
+                }
             }
             *woken = false;
         }
@@ -684,6 +689,28 @@ impl Pipeline {
         }
         self.shown = (owner, serial);
     }
+
+    /// Статичная картинка темы: грузится на видеокарту один раз.
+    fn upload_static(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &StaticFrame, owner: usize) {
+        if self.shown == (owner, 1) {
+            return;
+        }
+        if frame.width > 0 && frame.height > 0 {
+            let same = self.texture.as_ref().is_some_and(|(_, _, w, h)| *w == frame.width && *h == frame.height);
+            if !same {
+                let (texture, bind) = self.texture_for(device, frame.width, frame.height);
+                self.texture = Some((texture, bind, frame.width, frame.height));
+            }
+            let (texture, ..) = self.texture.as_ref().unwrap();
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &frame.pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(frame.width * 4), rows_per_image: Some(frame.height) },
+                wgpu::Extent3d { width: frame.width, height: frame.height, depth_or_array_layers: 1 },
+            );
+        }
+        self.shown = (owner, 1);
+    }
 }
 
 impl shader::Primitive for Primitive {
@@ -765,26 +792,44 @@ const BACKDROP_WIDTH: i64 = 960;
 const BACKDROP_HEIGHT: i64 = 540;
 /// Фон не рисовался дольше — окна не видно, видео на паузу.
 const BACKDROP_HIDDEN_MS: u64 = 1500;
-/// Фон перерисовывается сам, без пересборки интерфейса: 24 кадра в секунду, как видео фона.
+/// Фон перерисовывается сам, без пересборки интерфейса: 24 кадра в секунду для видео/частиц,
+/// 30 кадров для реактивных эффектов под музыку и 12 кадров при тлении на паузе.
 const BACKDROP_FRAME: Duration = Duration::from_micros(41_667);
+const REACTIVE_FRAME: Duration = Duration::from_millis(33);
+const IDLE_FRAME: Duration = Duration::from_millis(80);
 
-/// Миллисекунды от запуска программы: часы фона и пузырей.
+/// Миллисекунды от запуска программы: часы фона и частиц.
 fn epoch() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 /// Сколько места у одной ячейки параметров фона: фон и каждая стеклянная панель пишут свою.
 const SLOT_STRIDE: u64 = 256;
-const SLOT_SIZE: u64 = 8 * 16;
+const SLOT_SIZE: u64 = 12 * 16;
 /// Ячейки: 0 — фон окна, дальше панели.
 pub const SLOT_BACKDROP: u32 = 0;
 pub const SLOT_CONTENT: u32 = 1;
 pub const SLOT_PLAYER: u32 = 2;
 const SLOTS: u64 = 4;
 
-/// Стеклянная панель над фоном: под ней тот же кусок видео, что и на фоне, только
-/// размытый и подкрашенный. С `glass` — Liquid Glass: края преломляют фон, по кромке блики.
+/// Готовый растр статичной картинки темы (плотно упакованный RGBA8).
+pub struct StaticFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Частицы поверх фона.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Particles {
+    None,
+    Bubbles { color: [f32; 3], count: f32 },
+    Petals { count: f32 },
+}
+
+/// Стеклянная панель над фоном: под ней тот же кусок фона, только размытый и подкрашенный.
+/// С `glass` — Liquid Glass: края преломляют фон, по кромке блики.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Panel {
     pub radius: f32,
@@ -793,33 +838,69 @@ pub struct Panel {
     pub blur: f32,
     /// Сила Liquid Glass от 0 до 1; 0 — обычное матовое стекло.
     pub glass: f32,
+    /// Отсвет кромки и нижнего свечения Liquid Glass.
+    pub glow: [f32; 3],
+    /// Глянец верхней половины панели в стиле Windows 7 / Frutiger Aero (0..1).
+    pub sheen: f32,
 }
 
-/// Живой фон темы на всё окно: кадр видео как `cover` (обрезается по краям, `focus` — какая
-/// точка кадра остаётся на виду), приглушённый под текст, при желании размытый, и пузыри
-/// поверх. Тот же виджет с `panel` — стекло панели над этим фоном.
+/// Живой или картиночный фон темы на всё окно: кадр как `cover` (`focus` — какая точка
+/// остаётся на виду), приглушённый под текст, при желании размытый, с частицами или
+/// реактивным свечением поверх. Тот же виджет с `panel` — стекло панели над этим фоном.
 pub struct Backdrop {
     inner: Option<Arc<Inner>>,
-    /// Яркость и насыщенность кадра.
+    fallback: Option<Arc<StaticFrame>>,
+    pub animate_video: bool,
+    /// Яркость, насыщенность и контраст кадра.
     pub bright: f32,
     pub saturation: f32,
-    /// Сколько пузырей: 0 — без них.
-    pub bubbles: f32,
+    pub contrast: f32,
+    pub vignette_center: (f32, f32),
+    pub vignette_edge: f32,
+    pub particles: Particles,
     pub focus: (f32, f32),
     /// Размытие фона в точках.
     pub blur: f32,
+    /// Свечение глаз Сакуи и луны (Night of Knights).
+    pub eyes: bool,
+    pub audio: Option<(Arc<[AtomicU32; 3]>, f32)>,
     panel: Option<Panel>,
     slot: u32,
 }
 
 impl Backdrop {
-    pub fn new(video: Option<&Video>) -> Self {
-        Backdrop { inner: video.map(|video| video.inner.clone()), bright: 0.62, saturation: 0.8, bubbles: 14.0, focus: (0.4, 0.5), blur: 0.0, panel: None, slot: SLOT_BACKDROP }
+    pub fn new(video: Option<&Video>, fallback: Option<Arc<StaticFrame>>) -> Self {
+        Backdrop {
+            inner: video.map(|video| video.inner.clone()),
+            fallback,
+            animate_video: video.is_some(),
+            bright: 0.62,
+            saturation: 0.8,
+            contrast: 1.05,
+            vignette_center: (0.45, 0.35),
+            vignette_edge: 0.35,
+            particles: Particles::None,
+            focus: (0.4, 0.5),
+            blur: 0.0,
+            eyes: false,
+            audio: None,
+            panel: None,
+            slot: SLOT_BACKDROP,
+        }
     }
 
     /// Стекло панели над фоном `backdrop` (яркость, насыщенность и место кадра — его же).
     pub fn panel(backdrop: &Backdrop, slot: u32, panel: Panel) -> Self {
-        Backdrop { inner: backdrop.inner.clone(), bubbles: 0.0, panel: Some(panel), slot, ..*backdrop }
+        Backdrop {
+            inner: backdrop.inner.clone(),
+            fallback: backdrop.fallback.clone(),
+            animate_video: false,
+            particles: Particles::None,
+            audio: None,
+            panel: Some(panel),
+            slot,
+            ..*backdrop
+        }
     }
 }
 
@@ -828,24 +909,42 @@ impl<Message> shader::Program<Message> for Backdrop {
     type Primitive = BackdropPrimitive;
 
     fn update(&self, _: &mut (), event: &iced::Event, _: Rectangle, _: mouse::Cursor) -> Option<shader::Action<Message>> {
-        // Фон сам заказывает следующий кадр: интерфейс при этом не пересобирается. Панели
-        // перерисовываются вместе с ним.
-        if self.panel.is_some() {
+        if self.panel.is_some() || !crate::caption::visible() {
             return None;
         }
         let iced::Event::Window(iced::window::Event::RedrawRequested(now)) = event else { return None };
         if let Some(inner) = &self.inner {
             inner.seen.store(epoch(), Ordering::Relaxed);
         }
-        Some(shader::Action::request_redraw_at(*now + BACKDROP_FRAME))
+        if !self.animate_video && matches!(self.particles, Particles::None) && !self.eyes {
+            return None;
+        }
+        let step = if self.eyes {
+            if self.audio.as_ref().is_some_and(|(_, g)| *g > 0.0) {
+                REACTIVE_FRAME
+            } else if matches!(self.particles, Particles::None) && !self.animate_video {
+                IDLE_FRAME
+            } else {
+                BACKDROP_FRAME
+            }
+        } else {
+            BACKDROP_FRAME
+        };
+        Some(shader::Action::request_redraw_at(*now + step))
     }
 
     fn draw(&self, _: &(), _: mouse::Cursor, _: Rectangle) -> BackdropPrimitive {
         BackdropPrimitive {
             inner: self.inner.clone(),
-            look: [self.bright, self.saturation, self.bubbles, (epoch() % 3_600_000) as f32 / 1000.0],
+            fallback: self.fallback.clone(),
+            look: [self.bright, self.saturation, self.contrast, (epoch() % 3_600_000) as f32 / 1000.0],
+            vignette_center: self.vignette_center,
+            vignette_edge: self.vignette_edge,
+            particles: self.particles,
             focus: self.focus,
             blur: self.blur,
+            eyes: self.eyes,
+            audio: self.audio.clone(),
             panel: self.panel,
             slot: self.slot,
         }
@@ -854,9 +953,15 @@ impl<Message> shader::Program<Message> for Backdrop {
 
 pub struct BackdropPrimitive {
     inner: Option<Arc<Inner>>,
+    fallback: Option<Arc<StaticFrame>>,
     look: [f32; 4],
+    vignette_center: (f32, f32),
+    vignette_edge: f32,
+    particles: Particles,
     focus: (f32, f32),
     blur: f32,
+    eyes: bool,
+    audio: Option<(Arc<[AtomicU32; 3]>, f32)>,
     panel: Option<Panel>,
     slot: u32,
 }
@@ -867,26 +972,110 @@ impl std::fmt::Debug for BackdropPrimitive {
     }
 }
 
+struct AudioState {
+    lo: f32,
+    mid: f32,
+    hi: f32,
+    level: f32,
+    beat: f32,
+    prev_energy: f32,
+    flux_mean: f32,
+    flux_var: f32,
+    last_tick: Instant,
+    last_onset: Instant,
+}
+
+impl AudioState {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { lo: 0.0, mid: 0.1, hi: 0.0, level: 0.1, beat: 0.0, prev_energy: 0.0, flux_mean: 0.0, flux_var: 0.0001, last_tick: now, last_onset: now }
+    }
+
+    fn step(&mut self, audio: Option<&(Arc<[AtomicU32; 3]>, f32)>, time_sec: f32) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.001, 0.1);
+        self.last_tick = now;
+        let follow = |cur: f32, target: f32, rate: f32| cur + (target - cur) * (dt * rate).min(1.0);
+        if let Some((levels, gain)) = audio.filter(|(_, g)| *g > 0.0) {
+            let raw = [
+                f32::from_bits(levels[0].load(Ordering::Relaxed)),
+                f32::from_bits(levels[1].load(Ordering::Relaxed)),
+                f32::from_bits(levels[2].load(Ordering::Relaxed)),
+            ];
+            let lo_t = (raw[0] / gain * 2.2).clamp(0.0, 1.0);
+            let mid_t = (raw[1] / gain * 2.8).clamp(0.0, 1.0);
+            let hi_t = (raw[2] / gain * 3.6).clamp(0.0, 1.0);
+            let energy = lo_t * 0.4 + mid_t * 0.35 + hi_t * 0.25;
+            let flux = (energy - self.prev_energy).max(0.0);
+            self.prev_energy = energy;
+            let k = (dt * 1.6).min(1.0);
+            let dev = flux - self.flux_mean;
+            self.flux_mean += dev * k;
+            self.flux_var += (dev * dev - self.flux_var) * k;
+            let sigma = self.flux_var.max(0.0).sqrt();
+            if energy > 0.02 && flux > self.flux_mean + 1.5 * sigma + 0.015 && now.duration_since(self.last_onset).as_millis() > 110 {
+                self.last_onset = now;
+                let strength = ((flux - self.flux_mean) / (3.0 * sigma + 0.02)).clamp(0.0, 1.0);
+                self.beat = self.beat.max(0.45 + strength * 0.55).min(1.0);
+            }
+            self.beat *= (-dt / 0.16).exp();
+            let peak = lo_t.max(mid_t).max(hi_t);
+            let all = energy * 0.85 + peak * 0.15;
+            self.lo = follow(self.lo, lo_t.powf(1.3), 22.0);
+            self.mid = follow(self.mid, mid_t.powf(1.3), 22.0);
+            self.hi = follow(self.hi, hi_t.powf(1.3), 26.0);
+            self.level = follow(self.level, 0.08 + all.powf(1.6) * 0.92, 16.0);
+        } else {
+            let idle = 0.10 + 0.06 * (time_sec * 1.11).sin();
+            self.beat *= (-dt / 0.16).exp();
+            self.prev_energy = 0.0;
+            self.level = follow(self.level, idle, 4.0);
+            self.lo = follow(self.lo, 0.0, 4.0);
+            self.mid = follow(self.mid, idle, 4.0);
+            self.hi = follow(self.hi, 0.0, 4.0);
+        }
+    }
+}
+
 /// Своё хранилище на видеокарте: фон и открытый клип рисуются одновременно. Параметры —
 /// по ячейке на фон и каждую панель.
-pub struct BackdropPipeline(Pipeline);
+pub struct BackdropPipeline {
+    pipeline: Pipeline,
+    audio: AudioState,
+}
 
 impl shader::Pipeline for BackdropPipeline {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        BackdropPipeline(Pipeline::build(device, queue, format, BACKDROP_SHADER, SLOT_STRIDE * SLOTS, Some(SLOT_SIZE)))
+        Self { pipeline: Pipeline::build(device, queue, format, BACKDROP_SHADER, SLOT_STRIDE * SLOTS, Some(SLOT_SIZE)), audio: AudioState::new() }
     }
 }
 
 impl shader::Primitive for BackdropPrimitive {
     type Pipeline = BackdropPipeline;
 
-    fn prepare(&self, pipeline: &mut BackdropPipeline, device: &wgpu::Device, queue: &wgpu::Queue, bounds: &Rectangle, viewport: &Viewport) {
-        let pipeline = &mut pipeline.0;
-        let owner = self.inner.as_ref().map_or(0, |inner| Arc::as_ptr(inner) as usize);
-        let serial = self.inner.as_ref().map_or(0, |inner| inner.serial.load(Ordering::SeqCst));
-        if let Some(inner) = &self.inner {
-            pipeline.upload(device, queue, inner, owner, serial);
+    fn prepare(&self, state: &mut BackdropPipeline, device: &wgpu::Device, queue: &wgpu::Queue, bounds: &Rectangle, viewport: &Viewport) {
+        if self.panel.is_none() && self.eyes {
+            state.audio.step(self.audio.as_ref(), self.look[3]);
         }
+        let pipeline = &mut state.pipeline;
+        let video_owner = self.inner.as_ref().map_or(0, |inner| Arc::as_ptr(inner) as usize);
+        let video_serial = self.inner.as_ref().map_or(0, |inner| inner.serial.load(Ordering::SeqCst));
+        let use_video = self.inner.as_ref().filter(|_| video_serial > 0).is_some_and(|inner| {
+            let has_frame = inner.frame.lock().unwrap().width > 0;
+            if has_frame {
+                pipeline.upload(device, queue, inner, video_owner, video_serial);
+            }
+            has_frame
+        });
+        let (active_owner, active_serial) = if use_video {
+            (video_owner, video_serial)
+        } else if let Some(frame) = &self.fallback {
+            let owner = Arc::as_ptr(frame) as usize;
+            pipeline.upload_static(device, queue, frame, owner);
+            (owner, 1)
+        } else {
+            (0, 0)
+        };
         let scale = viewport.scale_factor();
         let area = [bounds.x * scale, bounds.y * scale, bounds.width * scale, bounds.height * scale];
         let window = viewport.physical_size();
@@ -900,19 +1089,39 @@ impl shader::Primitive for BackdropPrimitive {
             }
             None => [0.0; 4],
         };
-        let ready = pipeline.texture.is_some() && owner != 0 && owner == pipeline.shown.0 && serial > 0;
+        let ready = pipeline.texture.is_some() && active_owner != 0 && active_owner == pipeline.shown.0 && active_serial > 0;
         let has = if ready { 1.0 } else { 0.0 };
-        let (mode, radius, tint, panel_blur, glass) = match self.panel {
-            Some(panel) => (1.0, panel.radius * scale, [panel.tint.r, panel.tint.g, panel.tint.b, panel.tint.a], panel.blur * scale, panel.glass),
-            None => (0.0, 0.0, [0.0; 4], 0.0, 0.0),
+        let (mode, radius, tint, panel_blur, glass, glow, sheen) = match self.panel {
+            Some(panel) => (1.0, panel.radius * scale, [panel.tint.r, panel.tint.g, panel.tint.b, panel.tint.a], panel.blur * scale, panel.glass, panel.glow, panel.sheen),
+            None => (0.0, 0.0, [0.0; 4], 0.0, 0.0, [0.0; 3], 0.0),
         };
-        let values: [[f32; 4]; 8] = [area, picture, [scale, has, radius, mode], self.look, [self.blur * scale, panel_blur, glass, 0.0], tint, [width, height, 0.0, 0.0], [0.0; 4]];
+        let (particle_mode, particle_count, pcolor) = match self.particles {
+            Particles::None => (0.0, 0.0, [0.0; 3]),
+            Particles::Bubbles { color, count } => (1.0, count, color),
+            Particles::Petals { count } => (2.0, count, [0.0; 3]),
+        };
+        let eyes_on = if self.eyes { 1.0 } else { 0.0 };
+        let a = &state.audio;
+        let values: [[f32; 4]; 12] = [
+            area,
+            picture,
+            [scale, has, radius, mode],
+            self.look,
+            [self.blur * scale, panel_blur, glass, sheen],
+            tint,
+            [width, height, self.vignette_center.0, self.vignette_center.1],
+            [self.vignette_edge, particle_mode, particle_count, eyes_on],
+            [pcolor[0], pcolor[1], pcolor[2], 0.0],
+            [glow[0], glow[1], glow[2], 0.0],
+            [a.level, a.beat, a.lo, a.mid],
+            [a.hi, 0.0, 0.0, 0.0],
+        ];
         let bytes: Vec<u8> = values.iter().flatten().flat_map(|x| x.to_ne_bytes()).collect();
         queue.write_buffer(&pipeline.uniforms, u64::from(self.slot) * SLOT_STRIDE, &bytes);
     }
 
     fn draw(&self, pipeline: &BackdropPipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
-        let pipeline = &pipeline.0;
+        let pipeline = &pipeline.pipeline;
         // Без кадра шейдеру всё равно нужна привязка: пустая текстура 1×1.
         let Some(bind) = pipeline.texture.as_ref().map(|(_, bind, ..)| bind).or(pipeline.empty.as_ref().map(|(_, bind)| bind)) else { return true };
         render_pass.set_pipeline(&pipeline.pipeline);
@@ -928,13 +1137,23 @@ struct Uniforms {
     picture: vec4<f32>,
     // масштаб, есть ли кадр, радиус панели, 0 — фон / 1 — панель
     extra: vec4<f32>,
-    // яркость, насыщенность, пузыри, время
+    // яркость, насыщенность, контраст, время
     look: vec4<f32>,
-    // размытие фона, размытие панели, Liquid Glass
+    // размытие фона, размытие панели, Liquid Glass, глянец Aero
     blur: vec4<f32>,
     tint: vec4<f32>,
+    // ширина окна, высота окна, центр виньетки (x, y)
     window: vec4<f32>,
-    spare: vec4<f32>,
+    // сила виньетки по краям, режим частиц (0/1/2), число частиц, глаза Сакуи (0/1)
+    mode: vec4<f32>,
+    // цвет пузырей
+    pcolor: vec4<f32>,
+    // цвет отсвета Liquid Glass
+    glow: vec4<f32>,
+    // уровень, удар, низы, середина
+    audio: vec4<f32>,
+    // верха
+    audio2: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -956,33 +1175,137 @@ fn noise(p: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
 }
 
-// Точка кадра под точкой окна, приглушённая в холодную бирюзу, как у темы в Tune Client.
-fn video(p: vec2<f32>) -> vec3<f32> {
+fn screen_blend(base: vec3<f32>, add: vec3<f32>) -> vec3<f32> {
+    return 1.0 - (1.0 - base) * (1.0 - clamp(add, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+fn eye_glow(d: vec2<f32>, scale: f32, lv: f32, lo: f32, mid: f32, beat: f32) -> vec3<f32> {
+    let r = length(d) / (0.05 * scale * (0.55 + lo * 0.6 + mid * 0.2 + beat * 0.7));
+    if (r >= 1.0) {
+        return vec3<f32>(0.0);
+    }
+    let op = 0.25 + lv * 0.35 + lo * 0.25 + beat * 0.5;
+    let core = vec3<f32>(1.0, 0.82, 0.86) * (1.0 - smoothstep(0.0, 0.2, r));
+    let midc = vec3<f32>(1.0, 0.20, 0.33) * (1.0 - smoothstep(0.14, 0.5, r)) * 0.75;
+    let outer = vec3<f32>(1.0, 0.08, 0.24) * (1.0 - smoothstep(0.38, 0.9, r)) * 0.28;
+    return (core + midc + outer) * op;
+}
+
+fn eye_star(d: vec2<f32>, angle: f32, scale: f32, hi: f32, beat: f32) -> vec3<f32> {
+    let op = clamp(hi * 0.7 + beat * 1.1 - 0.15, 0.0, 1.0);
+    let sz = 0.045 * scale * (0.15 + hi * 0.45 + beat * 0.9);
+    if (op <= 0.0 || sz <= 0.0001) {
+        return vec3<f32>(0.0);
+    }
+    let c = cos(angle);
+    let s = sin(angle);
+    let q = vec2<f32>(d.x * c + d.y * s, -d.x * s + d.y * c) / sz;
+    if (max(abs(q.x), abs(q.y)) > 1.2) {
+        return vec3<f32>(0.0);
+    }
+    let ray_h = (1.0 - smoothstep(0.0, 0.035, abs(q.y))) * (1.0 - smoothstep(0.0, 1.0, abs(q.x)));
+    let ray_v = (1.0 - smoothstep(0.0, 0.035, abs(q.x))) * (1.0 - smoothstep(0.0, 1.0, abs(q.y)));
+    let dot_c = 1.0 - smoothstep(0.0, 0.15, length(q));
+    return (vec3<f32>(1.0, 0.88, 0.91) * (ray_h + ray_v) + vec3<f32>(1.0) * dot_c) * op;
+}
+
+fn sakuya_effects(uv: vec2<f32>, mask_alpha: f32, base: vec3<f32>) -> vec3<f32> {
+    let lv = u.audio.x;
+    let beat = u.audio.y;
+    let lo = u.audio.z;
+    let mid = u.audio.w;
+    let hi = u.audio2.x;
+    let aspect_h = u.picture.w / max(u.picture.z, 1.0);
+    let scale_uv = vec2<f32>(1.0, aspect_h);
+
+    var glow = vec3<f32>(0.0);
+    // Маска глаз из альфа-канала sakuya-eyes.png.
+    let eye_op = 0.25 + lv * 0.65 + mid * 0.25 + beat * 0.75;
+    glow = glow + vec3<f32>(1.0, 0.16, 0.28) * mask_alpha * eye_op;
+
+    // Свечение и звёздочки вокруг зрачков.
+    let dl = (uv - vec2<f32>(0.7197, 0.2437)) * scale_uv;
+    let dr = (uv - vec2<f32>(0.7783, 0.3162)) * scale_uv;
+    glow = glow + eye_glow(dl, 1.0, lv, lo, mid, beat);
+    glow = glow + eye_glow(dr, 0.82, lv, lo, mid, beat);
+    glow = glow + eye_star(dl, 0.314 + beat * 0.52, 1.0, hi, beat);
+    glow = glow + eye_star(dr, -0.209 - beat * 0.52, 0.82, hi, beat);
+
+    // Лазерный блик от левого глаза.
+    let dir = vec2<f32>(-0.7478, -0.6639);
+    let perp = vec2<f32>(dir.y, -dir.x);
+    let t_s = dot(dl, dir);
+    let p_s = abs(dot(dl, perp));
+    let len_s = 0.26 * (0.6 + beat * 0.5);
+    if (t_s >= 0.0 && t_s <= len_s && p_s < 0.008) {
+        let along = smoothstep(len_s, 0.0, t_s);
+        let across = 1.0 - smoothstep(0.001, 0.006, p_s);
+        let streak_col = mix(vec3<f32>(1.0, 0.24, 0.37), vec3<f32>(1.0, 0.86, 0.90), 1.0 - t_s / len_s);
+        glow = glow + streak_col * along * across * (0.1 + mid * 0.3 + beat * 0.75);
+    }
+
+    // Дыхание луны под бас.
+    let dm = length((uv - vec2<f32>(0.82, 0.17)) * scale_uv) / 0.23;
+    if (dm < 1.0) {
+        let moon = (1.0 - smoothstep(0.0, 1.0, dm)) * (0.08 + lo * 0.35);
+        glow = glow + vec3<f32>(0.85, 0.92, 1.0) * moon;
+    }
+
+    return screen_blend(base, glow);
+}
+
+// Точка кадра под точкой окна с яркостью, насыщенностью, контрастом и виньеткой темы.
+fn sample_base(p: vec2<f32>) -> vec3<f32> {
     let uv = clamp((p - u.picture.xy) / u.picture.zw, vec2<f32>(0.0), vec2<f32>(1.0));
     let raw = textureSampleLevel(frame, smooth_, uv, 0.0).rgb;
     let gray = dot(raw, vec3<f32>(0.299, 0.587, 0.114));
     var tinted = mix(vec3<f32>(gray), raw, u.look.y) * u.look.x;
-    tinted = (tinted - 0.5) * 1.05 + 0.5;
-    // Края окна темнее, как в глубине аквариума.
-    let center = p / u.window.xy - vec2<f32>(0.45, 0.35);
-    let shade = mix(1.0, 0.65, clamp(length(center) / 0.9, 0.0, 1.0));
+    tinted = (tinted - 0.5) * u.look.z + 0.5;
+    let center = p / u.window.xy - u.window.zw;
+    let shade = mix(1.0, 1.0 - u.mode.x, clamp(length(center) / 0.9, 0.0, 1.0));
     return clamp(tinted * shade, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// Размытие: 16 точек по спирали, узор повёрнут шумом.
+fn apply_sakuya(p: vec2<f32>, base: vec3<f32>, fade: f32) -> vec3<f32> {
+    if (u.mode.w <= 0.5) {
+        return base;
+    }
+    let uv = clamp((p - u.picture.xy) / u.picture.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+    let mask_a = textureSampleLevel(frame, smooth_, uv, 0.0).a;
+    return mix(base, sakuya_effects(uv, mask_a, base), fade);
+}
+
+// Размытие: 8 точек по спирали, узор повёрнут шумом.
 fn blurred(p: vec2<f32>, radius: f32, seed: vec2<f32>) -> vec3<f32> {
     if (radius < 0.5) {
-        return video(p);
+        return sample_base(p);
     }
     var sum = vec3<f32>(0.0);
     let turn = noise(seed) * 6.2831853;
-    for (var i = 0; i < 16; i = i + 1) {
+    for (var i = 0; i < 8; i = i + 1) {
         let k = f32(i);
         let angle = k * 2.3999632 + turn;
-        let r = radius * sqrt((k + 0.5) / 16.0);
-        sum = sum + video(p + vec2<f32>(cos(angle), sin(angle)) * r);
+        let r = radius * sqrt((k + 0.5) / 8.0);
+        sum = sum + sample_base(p + vec2<f32>(cos(angle), sin(angle)) * r);
     }
-    return sum / 16.0;
+    return sum / 8.0;
+}
+
+// Размытие с хроматической дисперсией кромки Liquid Glass за один проход.
+fn blurred_dispersed(p: vec2<f32>, radius: f32, shift: vec2<f32>, seed: vec2<f32>) -> vec3<f32> {
+    if (radius < 0.5) {
+        return vec3<f32>(sample_base(p - shift).r, sample_base(p).g, sample_base(p + shift).b);
+    }
+    var sum = vec3<f32>(0.0);
+    let turn = noise(seed) * 6.2831853;
+    for (var i = 0; i < 8; i = i + 1) {
+        let k = f32(i);
+        let angle = k * 2.3999632 + turn;
+        let r = radius * sqrt((k + 0.5) / 8.0);
+        let q = p + vec2<f32>(cos(angle), sin(angle)) * r;
+        sum = sum + vec3<f32>(sample_base(q - shift).r, sample_base(q).g, sample_base(q + shift).b);
+    }
+    return sum / 8.0;
 }
 
 // Расстояние до скруглённого прямоугольника: меньше нуля — внутри.
@@ -995,7 +1318,7 @@ fn bubbles(local: vec2<f32>, size: vec2<f32>, base: vec4<f32>) -> vec4<f32> {
     var color = base.rgb;
     var alpha = base.a;
     let side = min(size.x, size.y);
-    let count = i32(u.look.z);
+    let count = i32(u.mode.z);
     for (var i = 0; i < count; i = i + 1) {
         let n = f32(i);
         let period = 16.0 + hash(n) * 16.0;
@@ -1008,15 +1331,49 @@ fn bubbles(local: vec2<f32>, size: vec2<f32>, base: vec4<f32>) -> vec4<f32> {
         let offset = local - center;
         let d = length(offset) / radius;
         if (d < 1.4) {
-            // Тонкая светлая кромка, бирюзовое тело и блик сверху слева.
             let rim = smoothstep(0.78, 0.96, d) * (1.0 - smoothstep(0.96, 1.04, d));
             let body = (1.0 - smoothstep(0.0, 1.0, d)) * 0.18;
             let glint = 1.0 - smoothstep(0.0, 0.28, length(offset / radius - vec2<f32>(-0.36, -0.44)));
             let glow = (1.0 - smoothstep(1.0, 1.4, d)) * 0.12;
             let a = clamp(rim * 0.75 + body + glint * 0.9 + glow, 0.0, 1.0) * 0.6;
-            let tint = mix(vec3<f32>(0.63, 1.0, 0.94), vec3<f32>(1.0), glint);
+            let tint = mix(u.pcolor.rgb, vec3<f32>(1.0), glint);
             color = color * (1.0 - a) + tint * a;
             alpha = alpha + a * (1.0 - alpha);
+        }
+    }
+    return vec4<f32>(color, alpha);
+}
+
+fn petals(local: vec2<f32>, size: vec2<f32>, base: vec4<f32>) -> vec4<f32> {
+    var color = base.rgb;
+    var alpha = base.a;
+    let side = min(size.x, size.y);
+    let count = i32(u.mode.z);
+    for (var i = 0; i < count; i = i + 1) {
+        let n = f32(i);
+        let period = 11.0 + hash(n) * 12.0;
+        let phase = fract(u.look.w / period + hash(n + 7.0));
+        let sway = (hash(n + 3.0) * 2.0 - 1.0) * 0.09 * size.x;
+        let fall = phase * 1.18 * size.y - 0.06 * size.y;
+        let drift = sway * sin(phase * 3.14159);
+        let radius = side * 0.0075 * (0.6 + hash(n + 11.0) * 1.2);
+        let center = vec2<f32>(hash(n + 5.0) * size.x + drift, fall);
+        let offset = local - center;
+        if (dot(offset, offset) < radius * radius * 4.5) {
+            let rot = phase * 9.77 + hash(n + 9.0) * 6.283;
+            let c = cos(rot);
+            let s = sin(rot);
+            let q = vec2<f32>(offset.x * c + offset.y * s, (-offset.x * s + offset.y * c) * 1.85);
+            let d = length(q) / radius;
+            if (d < 1.6) {
+                let leaf = 1.0 - smoothstep(0.82, 1.04, d);
+                let halo = (1.0 - smoothstep(0.7, 1.6, d)) * 0.25;
+                let a = clamp(leaf * 0.8 + halo, 0.0, 1.0);
+                let grad = clamp((q.x / radius + 1.0) * 0.5, 0.0, 1.0);
+                let tint = mix(vec3<f32>(1.0, 0.29, 0.42), vec3<f32>(0.70, 0.0, 0.16), grad);
+                color = color * (1.0 - a) + tint * a;
+                alpha = alpha + a * (1.0 - alpha);
+            }
         }
     }
     return vec4<f32>(color, alpha);
@@ -1029,9 +1386,15 @@ fn backdrop(pos: vec2<f32>) -> vec4<f32> {
     }
     var base = vec4<f32>(0.0);
     if (u.extra.y > 0.5) {
-        base = vec4<f32>(blurred(pos, u.blur.x, pos), 1.0);
+        base = vec4<f32>(apply_sakuya(pos, blurred(pos, u.blur.x, pos), 1.0), 1.0);
     }
-    return bubbles(local, u.area.zw, base);
+    if (u.mode.y > 1.5) {
+        return petals(local, u.area.zw, base);
+    }
+    if (u.mode.y > 0.5) {
+        return bubbles(local, u.area.zw, base);
+    }
+    return base;
 }
 
 fn panel(pos: vec2<f32>) -> vec4<f32> {
@@ -1045,6 +1408,7 @@ fn panel(pos: vec2<f32>) -> vec4<f32> {
     }
     let scale = u.extra.x;
     let glass = u.blur.z;
+    let sheen = u.blur.w;
     // Линза считается по прямоугольнику с большим скруглением: у обычного направление от
     // края на диагонали угла скачет, и угол делился бы швом надвое.
     let band = 44.0 * scale;
@@ -1064,17 +1428,26 @@ fn panel(pos: vec2<f32>) -> vec4<f32> {
         let spread = lens * 6.0 * scale * glass;
         // Посередине стекло чище, размытие сильнее к краю.
         let soft = u.blur.y * mix(1.0, 0.6 + 0.4 * lens, glass);
-        var seen = blurred(p, soft, pos);
+        var seen = vec3<f32>(0.0);
         if (spread > 0.35) {
-            seen = vec3<f32>(blurred(p - normal * spread, soft, pos).r, seen.g, blurred(p + normal * spread, soft, pos).b);
+            seen = blurred_dispersed(p, soft, normal * spread, pos);
+        } else {
+            seen = blurred(p, soft, pos);
         }
+        seen = apply_sakuya(p, seen, 1.0 / (1.0 + soft * 0.08));
         color = mix(seen, u.tint.rgb, density);
     }
+    let y = (pos.y - u.area.y) / max(u.area.w, 1.0);
+    if (sheen > 0.0) {
+        // Глянец Aero в духе Windows 7: светлая верхняя половина с переломом и голубой отсвет снизу.
+        let top_gloss = mix(0.28, 0.08, clamp(y / 0.46, 0.0, 1.0)) * (1.0 - smoothstep(0.46, 0.50, y));
+        let bot_bounce = smoothstep(0.78, 1.0, y) * 0.14;
+        color = color + vec3<f32>(1.0) * top_gloss * sheen + u.glow.rgb * bot_bounce * sheen;
+    }
     if (glass > 0.0) {
-        let y = (pos.y - u.area.y) / u.area.w;
-        // Мягкий блик сверху и бирюзовое свечение снизу, как свет над водой.
+        // Мягкий блик сверху и свечение снизу в цвете темы.
         color = color + vec3<f32>(1.0) * 0.06 * glass * (1.0 - smoothstep(0.0, 0.35, y));
-        color = color + vec3<f32>(0.47, 0.94, 0.88) * 0.08 * glass * smoothstep(0.7, 1.0, y);
+        color = color + u.glow.rgb * 0.08 * glass * smoothstep(0.7, 1.0, y);
         // Кромка: яркая там, куда падает свет (сверху слева), слабее напротив.
         let light = normalize(vec2<f32>(-0.55, -0.85));
         let band = 1.0 - smoothstep(0.0, 2.5 * scale, -d);
@@ -1082,7 +1455,7 @@ fn panel(pos: vec2<f32>) -> vec4<f32> {
         let spec = pow(max(dot(normal, light), 0.0), 1.6);
         let back = pow(max(dot(normal, -light), 0.0), 2.0);
         color = color + vec3<f32>(1.0) * band * (0.9 * spec + 0.18) * glass;
-        color = color + vec3<f32>(0.63, 1.0, 0.94) * band * back * 0.45 * glass;
+        color = color + u.glow.rgb * band * back * 0.45 * glass;
         color = color + vec3<f32>(1.0) * wide * spec * 0.08 * glass;
     }
     color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));

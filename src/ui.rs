@@ -3,7 +3,7 @@
 use iced::border::{self, Border};
 use iced::font::{Family, Weight};
 use iced::theme::Palette;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use iced::overlay::menu;
 use iced::widget::{button, container, pick_list, scrollable, slider, svg, text_input, Scrollable};
 use iced::{color, Background, Color, Element, Font, Length, Shadow, Theme};
+
+use crate::settings::Skin;
 
 /// Цвета одной темы. Сняты с токенов --ym-* оригинала: тёмная тема и светлая.
 pub struct Colors {
@@ -88,12 +90,16 @@ pub const LIGHT: Colors = Colors {
     danger: color!(0xe5484d),
 };
 
+const fn rgba8(r: u8, g: u8, b: u8, a: f32) -> Color {
+    Color { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a }
+}
+
 const fn navy(a: f32) -> Color {
-    Color { r: 6.0 / 255.0, g: 46.0 / 255.0, b: 58.0 / 255.0, a }
+    rgba8(6, 46, 58, a)
 }
 
 const fn sea(a: f32) -> Color {
-    Color { r: 230.0 / 255.0, g: 252.0 / 255.0, b: 250.0 / 255.0, a }
+    rgba8(230, 252, 250, a)
 }
 
 /// Тема Aquarium, как в Tune Client: толща бирюзовой воды. Подложки полупрозрачные — под
@@ -119,18 +125,130 @@ pub const AQUARIUM: Colors = Colors {
     danger: color!(0xf87171),
 };
 
-/// Кромка стекла у панелей Aquarium.
-const AQUARIUM_RIM: Color = Color { r: 220.0 / 255.0, g: 1.0, b: 250.0 / 255.0, a: 0.18 };
+/// Тема EVERYTHING WILL FREEZE: чёрно-белый монохром с тёмным матовым стеклом.
+pub const EVERYTHING_WILL_FREEZE: Colors = Colors {
+    base: color!(0x000000),
+    content: rgba8(10, 10, 10, 0.72),
+    player: rgba8(10, 10, 10, 0.78),
+    tile: white(0.07),
+    popover: rgba8(20, 20, 20, 0.95),
+    menu: rgba8(23, 23, 23, 0.96),
+    tooltip: rgba8(36, 36, 36, 0.96),
+    strong: color!(0xffffff),
+    text: color!(0xf4f4f4),
+    muted: white(0.68),
+    faint: white(0.35),
+    control: white(0.09),
+    control_hover: white(0.16),
+    control_pressed: white(0.24),
+    accent: color!(0xeeeeee),
+    accent_hover: color!(0xffffff),
+    on_accent: color!(0x080808),
+    danger: color!(0xf87171),
+};
 
-static AQUARIUM_ON: AtomicBool = AtomicBool::new(false);
+/// Тема Frutiger Aero: лазурное глянцевое стекло в духе Windows 7 и светящиеся акценты.
+pub const FRUTIGER_AERO: Colors = Colors {
+    base: color!(0x0a3a6e),
+    content: rgba8(12, 70, 130, 0.34),
+    player: rgba8(12, 70, 130, 0.44),
+    tile: white(0.09),
+    popover: rgba8(12, 70, 130, 0.92),
+    menu: rgba8(12, 70, 130, 0.94),
+    tooltip: rgba8(12, 70, 130, 0.94),
+    strong: color!(0xffffff),
+    text: color!(0xebf7ff),
+    muted: rgba8(235, 247, 255, 0.74),
+    faint: rgba8(235, 247, 255, 0.44),
+    control: white(0.12),
+    control_hover: white(0.19),
+    control_pressed: white(0.28),
+    accent: color!(0x2fb5ff),
+    accent_hover: color!(0x7fd4ff),
+    on_accent: color!(0x06284d),
+    danger: color!(0xff6b72),
+};
 
-pub fn set_aquarium(on: bool) {
-    AQUARIUM_ON.store(on, Ordering::Relaxed);
+/// Тема Kokou no Sousei: холодный дымчатый кристалл и прозрачное стекло.
+pub const KOKOU_NO_SOUSEI: Colors = Colors {
+    base: color!(0x0b0c11),
+    content: rgba8(14, 17, 26, 0.38),
+    player: rgba8(14, 17, 26, 0.48),
+    tile: rgba8(189, 204, 216, 0.09),
+    popover: rgba8(20, 22, 31, 0.94),
+    menu: rgba8(24, 27, 38, 0.96),
+    tooltip: rgba8(35, 39, 54, 0.96),
+    strong: color!(0xffffff),
+    text: color!(0xeef3f7),
+    muted: rgba8(189, 204, 216, 0.65),
+    faint: rgba8(189, 204, 216, 0.36),
+    control: rgba8(189, 204, 216, 0.12),
+    control_hover: rgba8(189, 204, 216, 0.20),
+    control_pressed: rgba8(189, 204, 216, 0.28),
+    accent: color!(0xbdccd8),
+    accent_hover: color!(0xeef3f7),
+    on_accent: color!(0x0b0c11),
+    danger: color!(0xd94b56),
+};
+
+/// Тема Night of Knights: полуночный индиго Сакуи с алыми акцентами.
+pub const NIGHT_OF_KNIGHTS: Colors = Colors {
+    base: color!(0x04060f),
+    content: rgba8(12, 18, 48, 0.42),
+    player: rgba8(12, 18, 48, 0.52),
+    tile: white(0.06),
+    popover: rgba8(12, 18, 48, 0.94),
+    menu: rgba8(12, 18, 48, 0.96),
+    tooltip: rgba8(12, 18, 48, 0.96),
+    strong: color!(0xffffff),
+    text: color!(0xf2f5ff),
+    muted: rgba8(226, 232, 255, 0.64),
+    faint: rgba8(226, 232, 255, 0.36),
+    control: white(0.08),
+    control_hover: white(0.14),
+    control_pressed: white(0.22),
+    accent: color!(0xff2d55),
+    accent_hover: color!(0xff5a78),
+    on_accent: color!(0xffffff),
+    danger: color!(0xff4a6a),
+};
+
+pub fn palette(skin: Skin) -> &'static Colors {
+    match skin {
+        Skin::Standard => &DARK,
+        Skin::Aquarium => &AQUARIUM,
+        Skin::EverythingWillFreeze => &EVERYTHING_WILL_FREEZE,
+        Skin::FrutigerAero => &FRUTIGER_AERO,
+        Skin::KokouNoSousei => &KOKOU_NO_SOUSEI,
+        Skin::NightOfKnights => &NIGHT_OF_KNIGHTS,
+    }
 }
 
-/// Включена тема Aquarium: окно без сплошного фона, под ним аквариум.
-pub fn aquarium() -> bool {
-    AQUARIUM_ON.load(Ordering::Relaxed)
+/// Кромка стекла у панелей темы.
+pub fn rim(skin: Skin) -> Color {
+    match skin {
+        Skin::Standard => DARK.control,
+        Skin::Aquarium => rgba8(220, 255, 250, 0.18),
+        Skin::EverythingWillFreeze => rgba8(255, 255, 255, 0.24),
+        Skin::FrutigerAero => rgba8(255, 255, 255, 0.42),
+        Skin::KokouNoSousei => rgba8(189, 204, 216, 0.26),
+        Skin::NightOfKnights => rgba8(255, 255, 255, 0.20),
+    }
+}
+
+static ACTIVE_SKIN: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_skin(skin: Skin) {
+    ACTIVE_SKIN.store(skin.to_u8(), Ordering::Relaxed);
+}
+
+pub fn skin() -> Skin {
+    Skin::from_u8(ACTIVE_SKIN.load(Ordering::Relaxed))
+}
+
+/// Включена тема с живым или картиночным фоном: окно без сплошного фона.
+pub fn themed() -> bool {
+    skin().has_backdrop()
 }
 
 /// Светлая ли сейчас тема. Меняется на ходу: стили читают её при каждой отрисовке.
@@ -153,8 +271,9 @@ pub fn set_full_dark(dark: bool) {
 
 /// Цвета текущей темы.
 pub fn c() -> &'static Colors {
-    if aquarium() {
-        return &AQUARIUM;
+    let active = skin();
+    if active.has_backdrop() {
+        return palette(active);
     }
     if is_light() && !FULL_DARK.load(Ordering::Relaxed) { &LIGHT } else { &DARK }
 }
@@ -274,6 +393,7 @@ impl Glyph {
 }
 
 static ORIGINAL: OnceLock<HashMap<String, svg::Handle>> = OnceLock::new();
+static FALLBACK: OnceLock<Mutex<HashMap<&'static str, svg::Handle>>> = OnceLock::new();
 
 /// Значки Яндекса, разобранные при запуске. Без них остаются свои.
 pub fn set_icons(icons: HashMap<String, Vec<u8>>) {
@@ -284,8 +404,14 @@ pub fn icon<'a, M: 'a>(glyph: Glyph, size: f32, tint: Color) -> Element<'a, M> {
     // Отрисовка значков не учитывает прозрачность оттенка, поэтому смешиваем с чёрным заранее.
     let tint = Color::from_rgb(tint.r * tint.a, tint.g * tint.a, tint.b * tint.a);
     let handle = ORIGINAL.get().and_then(|icons| icons.get(glyph.original)).cloned().unwrap_or_else(|| {
-        let source = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#fff" d="{}"/></svg>"##, glyph.path);
-        svg::Handle::from_memory(source.into_bytes())
+        let mut cache = FALLBACK.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        cache
+            .entry(glyph.path)
+            .or_insert_with(|| {
+                let source = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#fff" d="{}"/></svg>"##, glyph.path);
+                svg::Handle::from_memory(source.into_bytes())
+            })
+            .clone()
     });
     svg(handle)
         .width(Length::Fixed(size))
@@ -348,19 +474,21 @@ fn fill(color: Color) -> container::Style {
 }
 
 pub fn root(_: &Theme) -> container::Style {
-    fill(if aquarium() { Color::TRANSPARENT } else { c().base })
+    fill(if themed() { Color::TRANSPARENT } else { c().base })
 }
 
 pub fn content(_: &Theme) -> container::Style {
-    if aquarium() {
-        return container::Style { border: Border { color: AQUARIUM_RIM, width: 1.0, radius: 12.0.into() }, ..fill(Color::TRANSPARENT) };
+    let active = skin();
+    if active.has_backdrop() {
+        return container::Style { border: Border { color: rim(active), width: 1.0, radius: 12.0.into() }, ..fill(Color::TRANSPARENT) };
     }
     container::Style { border: Border { color: c().control, width: 1.0, radius: 12.0.into() }, ..fill(c().content) }
 }
 
 pub fn player(_: &Theme) -> container::Style {
-    if aquarium() {
-        return container::Style { border: Border { color: AQUARIUM_RIM, width: 1.0, radius: 12.0.into() }, ..fill(Color::TRANSPARENT) };
+    let active = skin();
+    if active.has_backdrop() {
+        return container::Style { border: Border { color: rim(active), width: 1.0, radius: 12.0.into() }, ..fill(Color::TRANSPARENT) };
     }
     container::Style { border: border::rounded(12), ..fill(c().player) }
 }
