@@ -9,6 +9,7 @@ mod sync;
 mod video;
 mod ynison;
 mod discord;
+mod external;
 #[path = "keyboard/mod.rs"]
 mod keylight;
 mod shell;
@@ -17,6 +18,7 @@ mod uncensor;
 mod export;
 mod skin;
 mod update;
+mod visualizer;
 mod everywhere;
 mod placement;
 mod taste;
@@ -859,10 +861,36 @@ struct UcPick {
     gone: HashSet<String>,
 }
 
+struct ExternalPick {
+    track: Track,
+    loading: bool,
+    resolving: Option<String>,
+    options: Option<Vec<external::AudioOption>>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CustomizeTab {
+    Themes,
+    Visualizers,
+}
+
+impl CustomizeTab {
+    const ALL: [CustomizeTab; 2] = [CustomizeTab::Themes, CustomizeTab::Visualizers];
+
+    fn label(self) -> &'static str {
+        match self {
+            CustomizeTab::Themes => "Темы",
+            CustomizeTab::Visualizers => "Визуализаторы",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Dialog {
     Spoof,
     UcPick,
+    ExternalPick,
     Create,
     Rename(Playlist),
     Describe(Playlist),
@@ -1487,6 +1515,14 @@ struct App {
     wave_repelled_genres: RefCell<HashSet<String>>,
     uncensor: bool,
     catalog: bool,
+    external_fallback: bool,
+    vk_account: Option<String>,
+    vk_connecting: bool,
+    external_pick: Option<ExternalPick>,
+    customize_tab: CustomizeTab,
+    visualizer: visualizer::Prefs,
+    vis_hex_a: String,
+    vis_hex_b: String,
     /// Запуск, трей и заголовок окна.
     window_prefs: settings::WindowPrefs,
     /// Статус в Discord: настройки, поток связи и что ему отправлено последним —
@@ -1883,6 +1919,23 @@ enum Message {
     KeepTrackToggle,
     UncensorToggle,
     CatalogToggle,
+    ExternalFallbackToggle,
+    ExternalClearCache,
+    VkConnect,
+    VkFinished(bool),
+    VkDisconnect,
+    ExternalPickOpen(Track),
+    ExternalPickRefresh,
+    ExternalPickLoaded(String, Vec<external::AudioOption>),
+    ExternalPickSelect(usize),
+    ExternalPickApplied(String, Result<Option<external::Source>, String>),
+    ExternalPickClear(String),
+    CustomizeTabSet(CustomizeTab),
+    VisualizerSet(visualizer::Prefs),
+    VisualizerSave,
+    VisualizerHexA(String),
+    VisualizerHexB(String),
+    VisualizerReset,
     OwnInWaveToggle,
     RestoredInWaveToggle,
     RestoredWave(Result<Vec<Track>, String>),
@@ -2182,6 +2235,8 @@ impl App {
         // Тема ставится до первого кадра, чтобы окно не мигнуло чужими цветами.
         ui::set_light(look_light(saved.look) && !saved.skin.has_backdrop());
         ui::set_skin(saved.skin);
+        external::init();
+        let vis_prefs = visualizer::load();
         let downloads = offline::load();
         let token = api::load_token();
         let token_known = token.is_some();
@@ -2361,6 +2416,14 @@ impl App {
             wave_repelled_genres: RefCell::new(HashSet::new()),
             uncensor: { uncensor::set_enabled(saved.uncensor); saved.uncensor },
             catalog: { uncensor::set_catalog_enabled(saved.catalog); saved.catalog },
+            external_fallback: saved.external_fallback,
+            vk_account: external::vk_account_name(),
+            vk_connecting: false,
+            external_pick: None,
+            customize_tab: CustomizeTab::Themes,
+            vis_hex_a: visualizer::format_hex(vis_prefs.color_a),
+            vis_hex_b: visualizer::format_hex(vis_prefs.color_b),
+            visualizer: vis_prefs,
             window_prefs: saved.window,
             discord_prefs: discord::load(),
             keyboard_prefs: keylight::load(),
@@ -2688,7 +2751,8 @@ impl App {
             let visible = caption::visible();
             let levels = visible && !self.lite && (self.full_fade.item.is_some() || (self.skin == Skin::NightOfKnights && self.themes.knights.reactive));
             let kb_preview = visible && self.section == Section::Settings && self.settings_tab == SettingsTab::Keyboard;
-            let spectrum = self.keyboard_prefs.enabled || kb_preview;
+            let vis_preview = visible && self.section == Section::Customize && self.customize_tab == CustomizeTab::Visualizers;
+            let spectrum = self.keyboard_prefs.enabled || kb_preview || (visible && !self.lite && (self.visualizer.enabled || vis_preview));
             p.set_analysis(levels, spectrum);
         }
     }
@@ -2810,22 +2874,32 @@ impl App {
     }
 
     fn save_settings(&self) {
-        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, eq: self.eq, crossfade: self.crossfade, normalize: self.normalize, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, themes: self.themes, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
+        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, eq: self.eq, crossfade: self.crossfade, normalize: self.normalize, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, themes: self.themes, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, external_fallback: self.external_fallback, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
     }
 
     /// Куда идти дальше кнопкой или по концу трека. В волне повтора нет: она бесконечна.
     /// Недоступные треки пропускаются.
     fn next_index(&self) -> Option<usize> {
         let index = self.current?;
-        let open = |i: &usize| self.queue.get(*i).is_some_and(Self::is_track_playable);
+        let open = |i: &usize| self.queue.get(*i).is_some_and(|t| self.is_track_playable(t));
         if let Some(next) = (index + 1..self.queue.len()).find(open) {
             return Some(next);
         }
         (self.repeat == Repeat::All && !self.wave_queue).then(|| (0..=index).find(open)).flatten()
     }
 
-    fn is_track_playable(track: &Track) -> bool {
-        !track.unavailable || uncensor::file(&track.id).is_some()
+    fn can_external(&self, track: &Track) -> bool {
+        self.external_fallback
+            && !self.offline
+            && !track.ugc
+            && !track.remember
+            && !track.smart_preview
+            && !uncensor::is_catalog_track(&track.id)
+            && !track.title.trim().is_empty()
+    }
+
+    fn is_track_playable(&self, track: &Track) -> bool {
+        !track.unavailable || uncensor::file(&track.id).is_some() || external::has_pinned(&track.id) || self.can_external(track)
     }
 
     fn row_count(&self, section: Section) -> usize {
@@ -3741,8 +3815,9 @@ impl App {
         }
         let (Some(token), Some(track)) = (self.token(), self.download_queue.pop_front()) else { return Task::none() };
         self.download_now = Some(track.id.clone());
+        let allow_ext = self.external_fallback && !track.ugc && !track.remember && !track.smart_preview && !uncensor::is_catalog_track(&track.id);
         let (quality, id) = (self.quality.code(), track.id.clone());
-        Task::perform(background(move || offline::download(&track, quality, &token)), move |result| Message::Downloaded(id.clone(), result))
+        Task::perform(background(move || offline::download_with_external(&track, quality, &token, allow_ext)), move |result| Message::Downloaded(id.clone(), result))
     }
 
     /// Список скачанного поменялся: обновить номера, список для страницы и файл со списком.
@@ -4302,8 +4377,8 @@ impl App {
 
     fn play(&mut self, index: usize) -> Task<Message> {
         // На недоступный трек попадают перемешиванием или сменой очереди: играет следующий доступный.
-        if self.queue.get(index).is_some_and(|track| !Self::is_track_playable(track)) {
-            return match (index + 1..self.queue.len()).find(|&i| Self::is_track_playable(&self.queue[i])) {
+        if self.queue.get(index).is_some_and(|track| !self.is_track_playable(track)) {
+            return match (index + 1..self.queue.len()).find(|&i| self.is_track_playable(&self.queue[i])) {
                 Some(next) => self.play(next),
                 None => self.notify(UNAVAILABLE.to_string()),
             };
@@ -4395,26 +4470,63 @@ impl App {
         let quality = self.quality;
         // Отрывок трейлера — свой короткий файл: ни скачанный трек, ни подготовленный заранее не подходят.
         let preview = track.smart_preview;
+        let can_ext = self.can_external(&track);
+        let track_clone = track.clone();
+        let saved_ext_code = self.downloads.iter().find(|saved| saved.track.id == track.id).and_then(|saved| saved.external_source.clone());
         let local = self.downloads.iter()
             .find(|saved| saved.track.id == track.id && !preview && (self.offline || (!self.download_replace.contains(&saved.track.id) && !Self::is_downloaded_audio_stale(saved))))
             .map(|saved| (saved.path(), saved.codec.clone(), saved.sound()));
         let start = Task::perform(
             background(move || {
                 if let Some((path, codec, sound)) = local.filter(|(path, _, _)| path.exists()) {
+                    if let Some(src) = saved_ext_code.as_deref().and_then(external::Source::from_code) {
+                        external::set_active(&id, src);
+                        player.play_file_for(generation, Some(&id), &path, &codec)?;
+                        return Ok(api::Sound { label: format!("{} · {}", src.display_name(), api::codec_name(&codec)), quality: "external".into() });
+                    }
+                    external::clear_active(Some(&id));
                     player.play_file_for(generation, Some(&id), &path, &codec)?;
                     return Ok(sound);
                 }
                 if preview {
+                    external::clear_active(Some(&id));
                     let info = api::file_info(&id, SMART_PREVIEW, &token)?;
                     player.play_for(generation, Some(&id), &info)?;
                     return Ok(info.sound());
                 }
-                if let Some(started) = player.play_prepared_for(generation, Some(&id), &preload_key(&id, quality)) {
-                    return started;
+                if let Some((path, codec, src)) = external::pinned_file(&id) {
+                    external::set_active(&id, src);
+                    player.play_file_for(generation, Some(&id), &path, &codec)?;
+                    return Ok(api::Sound { label: format!("{} · {}", src.display_name(), api::codec_name(&codec)), quality: "external".into() });
                 }
-                let info = api::file_info(&id, quality.code(), &token)?;
-                player.play_for(generation, Some(&id), &info)?;
-                Ok(info.sound())
+                let has_uc = uncensor::file(&id).is_some();
+                if !has_uc {
+                    if let Some(started) = player.play_prepared_for(generation, Some(&id), &preload_key(&id, quality)) {
+                        external::clear_active(Some(&id));
+                        return started;
+                    }
+                }
+                let yandex_err = if has_uc || !track_clone.unavailable {
+                    match api::file_info(&id, quality.code(), &token).and_then(|info| {
+                        player.play_for(generation, Some(&id), &info)?;
+                        Ok(info.sound())
+                    }) {
+                        Ok(sound) => {
+                            external::clear_active(Some(&id));
+                            return Ok(sound);
+                        }
+                        Err(e) => Some(e),
+                    }
+                } else {
+                    None
+                };
+                if can_ext && !has_uc && yandex_err.as_deref().is_none_or(|e| !e.contains("401")) {
+                    let temp_path = Player::temp_file_path(generation);
+                    let (codec, src, _) = external::resolve_and_download(&track_clone, &temp_path)?;
+                    player.play_temp_file_for(generation, Some(&id), temp_path, &codec)?;
+                    return Ok(api::Sound { label: format!("{} · {}", src.display_name(), api::codec_name(&codec)), quality: "external".into() });
+                }
+                Err(yandex_err.unwrap_or_else(|| UNAVAILABLE.to_string()))
             }),
             move |result| Message::Started(generation, result),
         );
@@ -4446,6 +4558,9 @@ impl App {
             return None;
         }
         let current = self.current_track()?;
+        if external::active_source(&current.id).is_some() {
+            return None;
+        }
         let next = self.next_index().filter(|&next| Some(next) != self.current)?;
         let next_track = self.queue.get(next)?;
         let plan = self.cross_plan_between(current, next_track)?;
@@ -4799,7 +4914,7 @@ impl App {
         // В закрытом альбоме не играет ни один трек: очередь и играющий трек остаются как были.
         // Иначе очередь уже сменилась бы, номер играющего трека смотрел бы мимо неё — и
         // трекбар пропадал, хотя прежний трек играл дальше.
-        let playable = |track: &Track| Self::is_track_playable(track);
+        let playable = |track: &Track| self.is_track_playable(track);
         let any = if self.shuffle { tracks.iter().any(playable) } else { tracks.iter().skip(index).any(playable) };
         if !any {
             return self.notify(UNAVAILABLE.to_string());
@@ -7308,6 +7423,177 @@ impl App {
                 let pins = self.token().map_or(Task::none(), |token| Task::perform(background(move || api::pins(&token)), Message::PinsLoaded));
                 return Task::batch([self.liked_pages_load(), self.playlists_load(), pins, self.sync_catalog_and_downloads()]);
             }
+            Message::ExternalFallbackToggle => {
+                self.external_fallback = !self.external_fallback;
+                if !self.external_fallback {
+                    external::clear_active(None);
+                }
+                self.save_settings();
+            }
+            Message::ExternalClearCache => {
+                external::clear_cache();
+                return self.notify("Кэш сторонних источников очищен".to_string());
+            }
+            Message::VkConnect => {
+                if self.vk_connecting {
+                    return Task::none();
+                }
+                self.vk_connecting = true;
+                return Task::perform(background(vk_login_window), Message::VkFinished);
+            }
+            Message::VkFinished(ok) => {
+                self.vk_connecting = false;
+                external::init();
+                self.vk_account = external::vk_account_name();
+                if ok && self.vk_account.is_some() {
+                    return self.notify("ВКонтакте подключён".to_string());
+                } else if ok {
+                    return self.notify("Не удалось получить сессию ВКонтакте".to_string());
+                }
+            }
+            Message::VkDisconnect => {
+                external::clear_vk_session();
+                self.vk_account = None;
+                return self.notify("ВКонтакте отключён".to_string());
+            }
+            Message::ExternalPickOpen(track) => {
+                self.menu = None;
+                let id = track.id.clone();
+                self.external_pick = Some(ExternalPick {
+                    track: track.clone(),
+                    loading: true,
+                    resolving: None,
+                    options: None,
+                    error: None,
+                });
+                let open = self.update(Message::DialogOpen(Dialog::ExternalPick));
+                let load = Task::perform(
+                    background(move || (id, external::search_all_options(&track, false))),
+                    |(id, opts)| Message::ExternalPickLoaded(id, opts),
+                );
+                return Task::batch([open, load]);
+            }
+            Message::ExternalPickRefresh => {
+                let Some(pick) = &mut self.external_pick else { return Task::none() };
+                if pick.loading {
+                    return Task::none();
+                }
+                pick.loading = true;
+                pick.error = None;
+                let track = pick.track.clone();
+                let id = track.id.clone();
+                return Task::perform(
+                    background(move || (id, external::search_all_options(&track, true))),
+                    |(id, opts)| Message::ExternalPickLoaded(id, opts),
+                );
+            }
+            Message::ExternalPickLoaded(id, opts) => {
+                if let Some(pick) = &mut self.external_pick {
+                    if pick.track.id == id {
+                        pick.loading = false;
+                        pick.options = Some(opts);
+                    }
+                }
+            }
+            Message::ExternalPickSelect(idx) => {
+                let Some(pick) = &mut self.external_pick else { return Task::none() };
+                if pick.resolving.is_some() {
+                    return Task::none();
+                }
+                let Some(opt) = pick.options.as_ref().and_then(|o| o.get(idx)).cloned() else {
+                    return Task::none();
+                };
+                let track = pick.track.clone();
+                let id = track.id.clone();
+                pick.resolving = Some(opt.candidate.id.clone());
+                pick.error = None;
+                return Task::perform(
+                    background(move || {
+                        let hit = external::resolve_option(&opt)
+                            .ok_or_else(|| "Не удалось открыть этот вариант".to_string())?;
+                        external::save_pinned(&track, &hit)?;
+                        Ok(Some(hit.source))
+                    }),
+                    move |res| Message::ExternalPickApplied(id.clone(), res),
+                );
+            }
+            Message::ExternalPickClear(id) => {
+                if let Some(pick) = &mut self.external_pick {
+                    if pick.resolving.is_some() {
+                        return Task::none();
+                    }
+                    pick.resolving = Some("__auto__".to_string());
+                    pick.error = None;
+                }
+                external::clear_pinned(&id);
+                return self.handle(Message::ExternalPickApplied(id, Ok(None)));
+            }
+            Message::ExternalPickApplied(id, result) => {
+                match result {
+                    Ok(_) => {
+                        let picked_track = self.external_pick.take().map(|p| p.track);
+                        self.dialog = None;
+                        if let Some(cur_idx) = self.current {
+                            if self.queue.get(cur_idx).is_some_and(|t| t.id == id) {
+                                self.restart = Some(false);
+                                self.resume = Some(Duration::ZERO);
+                                self.resume_for = Some(id);
+                                return self.play(cur_idx);
+                            }
+                        }
+                        if let Some(idx) = self.queue.iter().position(|t| t.id == id) {
+                            return self.play(idx);
+                        }
+                        if let Some(track) = picked_track {
+                            let title = track.title.clone();
+                            return self.play_list(vec![track], title, 0);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(pick) = &mut self.external_pick {
+                            if pick.track.id == id {
+                                pick.resolving = None;
+                                pick.error = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
+            Message::CustomizeTabSet(tab) => {
+                self.customize_tab = tab;
+                self.list_offset = 0.0;
+                return operation::snap_to(Id::new(LIST), scrollable::RelativeOffset::START);
+            }
+            Message::VisualizerSet(prefs) => {
+                self.visualizer = prefs;
+                self.vis_hex_a = visualizer::format_hex(prefs.color_a);
+                self.vis_hex_b = visualizer::format_hex(prefs.color_b);
+                visualizer::save(&self.visualizer);
+            }
+            Message::VisualizerSave => {
+                visualizer::save(&self.visualizer);
+            }
+            Message::VisualizerHexA(text) => {
+                self.vis_hex_a = text.clone();
+                if let Some(rgb) = visualizer::parse_hex(&text) {
+                    self.visualizer.color_a = rgb;
+                    visualizer::save(&self.visualizer);
+                }
+            }
+            Message::VisualizerHexB(text) => {
+                self.vis_hex_b = text.clone();
+                if let Some(rgb) = visualizer::parse_hex(&text) {
+                    self.visualizer.color_b = rgb;
+                    visualizer::save(&self.visualizer);
+                }
+            }
+            Message::VisualizerReset => {
+                let enabled = self.visualizer.enabled;
+                self.visualizer = visualizer::Prefs { enabled, ..visualizer::Prefs::default() };
+                self.vis_hex_a = visualizer::format_hex(self.visualizer.color_a);
+                self.vis_hex_b = visualizer::format_hex(self.visualizer.color_b);
+                visualizer::save(&self.visualizer);
+            }
             Message::KeepTrackToggle => {
                 self.keep_track = !self.keep_track;
                 self.save_settings();
@@ -7660,7 +7946,7 @@ impl App {
             }
             Message::FocusMove(forward) => return if forward { operation::focus_next() } else { operation::focus_previous() },
             Message::Enter => {
-                let confirmable = !matches!(self.dialog, None | Some(Dialog::WaveTune | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_)));
+                let confirmable = !matches!(self.dialog, None | Some(Dialog::WaveTune | Dialog::TrackInfo(_) | Dialog::ExternalPick | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_)));
                 if confirmable {
                     return self.handle(Message::DialogConfirm);
                 }
@@ -7683,6 +7969,7 @@ impl App {
                 self.devices_menu = None;
                 self.page_menu = None;
                 self.dialog = None;
+                self.external_pick = None;
             }
             Message::MenuArtists => self.menu_artists = true,
             Message::MenuLists => {
@@ -7715,7 +8002,7 @@ impl App {
                         move || api::track_details(&id, &token)
                     }), move |r| Message::TrackInfoLoaded(id.clone(), r));
                 }
-                let focus = !matches!(dialog, Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes);
+                let focus = !matches!(dialog, Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::ExternalPick | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes);
                 self.dialog = Some(dialog);
                 if focus {
                     return operation::focus(Id::new(DIALOG_INPUT));
@@ -7751,7 +8038,7 @@ impl App {
                         self.dialog = Some(Dialog::UcPick);
                         self.handle(Message::UcPickGo)
                     }
-                    Dialog::WaveTune | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::News(_) => Task::none(),
+                    Dialog::WaveTune | Dialog::TrackInfo(_) | Dialog::ExternalPick | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::News(_) => Task::none(),
                     Dialog::Logout => self.handle(Message::Logout),
                     Dialog::ConcertCity => {
                         let _ = (uid, token);
@@ -8330,7 +8617,7 @@ impl App {
                 self.menu = None;
                 let fresh: Vec<Track> = tracks
                     .into_iter()
-                    .filter(|track| !track.unavailable && !self.download_ids.contains(&track.id) && self.download_now.as_deref() != Some(track.id.as_str()) && !self.download_queue.iter().any(|queued| queued.id == track.id))
+                    .filter(|track| self.is_track_playable(track) && !self.download_ids.contains(&track.id) && self.download_now.as_deref() != Some(track.id.as_str()) && !self.download_queue.iter().any(|queued| queued.id == track.id))
                     .collect();
                 if fresh.is_empty() {
                     return self.notify("Уже скачано".to_string());
@@ -9197,7 +9484,7 @@ impl App {
                     self.seeking = Some(0.0);
                     return self.update(Message::SeekDone);
                 }
-                if let Some(i) = self.current.and_then(|i| (0..i).rev().find(|&at| Self::is_track_playable(&self.queue[at]))) {
+                if let Some(i) = self.current.and_then(|i| (0..i).rev().find(|&at| self.is_track_playable(&self.queue[at]))) {
                     self.skip_feedback();
                     self.change_reason = Some("back_skip");
                     return self.play(i);
@@ -9696,6 +9983,7 @@ impl App {
             Dialog::TrackInfo(track) => return self.view_track_info(track),
             Dialog::Spoof => return self.view_spoof(),
             Dialog::UcPick => return self.view_uc_pick(),
+            Dialog::ExternalPick => return self.view_external_pick(),
             Dialog::Account => return self.view_account(),
             Dialog::Unsafe(_, go, modal) => return self.view_unsafe(go, modal),
             Dialog::Vibe(kind) => return self.view_vibe(kind),
@@ -10252,7 +10540,7 @@ impl App {
             items = items.push(item(ui::CHECK, if finished { "Отметить непрослушанным" } else { "Отметить прослушанным" }, Message::EpisodeFinished(track.clone(), !finished)));
             count += 1.0;
         }
-        if !track.unavailable {
+        if !track.unavailable || self.is_track_playable(track) {
             let saved = self.download_ids.contains(&track.id);
             items = items.push(if saved {
                 item(ui::DELETE, "Удалить из скачанного", Message::DownloadRemove(vec![track.id.clone()]))
@@ -10287,6 +10575,11 @@ impl App {
         }
         items = items.push(item(ui::INFO, "Сведения о треке", Message::DialogOpen(Dialog::TrackInfo(track.clone()))));
         count += 2.0;
+        // Сторонние источники: подбор варианта трека из других сервисов.
+        if self.can_external(track) || external::has_pinned(&track.id) {
+            items = items.push(item(ui::LINK, "Другие источники…", Message::ExternalPickOpen(track.clone())));
+            count += 1.0;
+        }
         // Как в FckCensor: своё название, исполнители, обложка и аудиофайл.
         if !track.ugc {
             items = items.push(item(ui::EDIT, "Подменить…", Message::SpoofOpen(Box::new(SpoofForm::track(track)))));
@@ -10370,7 +10663,8 @@ impl App {
         } else {
             self.cover(track, COVER)
         };
-        let (title_color, names_color) = match (current, track.unavailable) {
+        let unplayable = !self.is_track_playable(track);
+        let (title_color, names_color) = match (current, unplayable) {
             (true, _) => (ui::c().accent, ui::c().muted),
             (false, true) => (ui::c().muted, ui::c().faint),
             (false, false) => (ui::c().strong, ui::c().muted),
@@ -10394,7 +10688,7 @@ impl App {
             line = line.push(hint(glow(button(ui::icon(ui::CLOSE, 16.0, ui::c().muted)).padding(6).style(ui::ghost).on_press(Message::QueueRemove(index)), 20.0), "Удалить из очереди"));
             line = line.push(self.grip(DragList::Queue, index));
         }
-        let press = match (current, track.unavailable) {
+        let press = match (current, unplayable) {
             (true, _) => Message::Toggle,
             (false, true) => Message::Unavailable,
             (false, false) => Message::QueuePlay(index),
@@ -10742,6 +11036,148 @@ impl App {
         let window = reveal(container(ui::scroll(body).style(ui::scroll_still)).width(TUNE_WIDTH).max_height(tall).padding(24).style(ui::popover_faded(alpha))).scale(0.94 + 0.06 * alpha, 0.5, 0.5).shift(0.0, 10.0 * (1.0 - alpha));
         let dim = iced::Color::BLACK.scale_alpha(0.6 * alpha);
         reveal(mouse_area(container(mouse_area(window).on_press(Message::DialogInput(self.dialog_text.clone()))).center(Length::Fill).style(move |_| container::Style::default().background(dim))).on_press(Message::MenuClose)).inert(!self.dialog_fade.live).into()
+    }
+
+    fn view_external_pick(&self) -> Element<'_, Message> {
+        let alpha = self.dialog_fade.shown();
+        let Some(pick) = &self.external_pick else { return Space::new().into() };
+        let track = &pick.track;
+        let muted = |line: String| text(line).size(13).color(ui::c().muted.scale_alpha(alpha));
+        let subtitle = if track.artists.is_empty() {
+            track.title.clone()
+        } else {
+            format!("{} — {}", track.artists, track.title)
+        };
+        let mut body = column![
+            text("Другие источники").size(20).font(ui::font_medium()).color(ui::c().text.scale_alpha(alpha)),
+            muted(subtitle),
+        ]
+        .spacing(12);
+
+        let is_pinned = external::has_pinned(&track.id);
+        let active_url = external::active_hit_url(&track.id);
+        let active_src = external::active_source(&track.id);
+        let busy = pick.resolving.is_some();
+
+        if is_pinned {
+            let line = row![
+                column![
+                    text("Автовыбор").color(ui::c().text.scale_alpha(alpha)),
+                    text("Снять закрепление и снова выбирать лучший источник автоматически")
+                        .size(12)
+                        .color(ui::c().muted.scale_alpha(alpha)),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                ui::icon(ui::CLOSE, 18.0, ui::c().muted.scale_alpha(alpha)),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+            let card = button(line)
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(ui::button_faded(ui::row, alpha))
+                .on_press_maybe((!busy).then(|| Message::ExternalPickClear(track.id.clone())));
+            body = body.push(container(card).style(move |_| container::Style::default().background(ui::c().tile.scale_alpha(alpha)).border(iced::border::rounded(10))));
+        }
+
+        if let Some(err) = &pick.error {
+            body = body.push(text(err.clone()).size(13).color(ui::c().danger.scale_alpha(alpha)));
+        }
+
+        if pick.loading && pick.options.is_none() {
+            body = body.push(container(text("Ищем варианты в других сервисах…").color(ui::c().muted.scale_alpha(alpha))).padding([12, 4]));
+        } else if let Some(options) = &pick.options {
+            if options.is_empty() {
+                body = body.push(container(text("Ничего подходящего не нашлось").color(ui::c().muted.scale_alpha(alpha))).padding([12, 4]));
+            } else {
+                let mut rows = column![].spacing(2);
+                for (idx, opt) in options.iter().enumerate() {
+                    let cand = &opt.candidate;
+                    let is_this_busy = pick.resolving.as_deref() == Some(cand.id.as_str());
+                    let is_active = cand.stream_url.as_ref().is_some_and(|u| active_url.as_ref() == Some(u))
+                        || (active_url.is_none() && active_src == Some(cand.source) && idx == 0);
+                    let artist_part = if cand.artist.is_empty() {
+                        cand.source.display_name().to_string()
+                    } else {
+                        cand.artist.clone()
+                    };
+                    let meta = if cand.duration_ms > 0 {
+                        format!("{artist_part} · {}", clock(Duration::from_millis(cand.duration_ms)))
+                    } else {
+                        artist_part
+                    };
+                    let badge = container(
+                        text(cand.source.short_name())
+                            .size(11)
+                            .font(ui::font_medium())
+                            .color(if is_active { ui::c().on_accent } else { ui::c().text }.scale_alpha(alpha)),
+                    )
+                    .padding([2, 8])
+                    .style(move |_| {
+                        container::Style::default()
+                            .background(if is_active { ui::c().accent } else { ui::c().control }.scale_alpha(alpha))
+                            .border(iced::border::rounded(8))
+                    });
+                    let mut line = row![
+                        column![
+                            text(cand.title.clone()).color(ui::c().text.scale_alpha(alpha)).wrapping(Wrapping::None),
+                            text(meta).size(12).color(ui::c().muted.scale_alpha(alpha)).wrapping(Wrapping::None),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill)
+                        .clip(true),
+                        badge,
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center);
+                    if is_this_busy {
+                        line = line.push(text("…").color(ui::c().accent.scale_alpha(alpha)));
+                    } else if is_active {
+                        line = line.push(ui::icon(ui::CHECK, 18.0, ui::c().accent.scale_alpha(alpha)));
+                    }
+                    rows = rows.push(
+                        button(line)
+                            .width(Length::Fill)
+                            .padding([7, 12])
+                            .style(ui::button_faded(ui::row, alpha))
+                            .on_press_maybe((!busy).then_some(Message::ExternalPickSelect(idx))),
+                    );
+                }
+                body = body.push(
+                    container(ui::scroll(rows).style(ui::scroll_still))
+                        .max_height(360.0)
+                        .padding([4, 0])
+                        .style(move |_| container::Style::default().background(ui::c().tile.scale_alpha(alpha)).border(iced::border::rounded(10))),
+                );
+            }
+        }
+
+        let secondary = |label: &str, message: Option<Message>| {
+            shine(
+                button(text(label.to_string()).color(ui::c().text.scale_alpha(alpha)))
+                    .padding([8, 18])
+                    .style(ui::button_faded(ui::secondary, alpha))
+                    .on_press_maybe(message),
+                24.0,
+            )
+        };
+        let mut buttons = row![].spacing(10).align_y(Alignment::Center);
+        if !self.offline {
+            let refresh_label = if pick.loading { "Ищем…" } else { "Обновить" };
+            buttons = buttons.push(secondary(refresh_label, (!pick.loading && !busy).then_some(Message::ExternalPickRefresh)));
+        }
+        buttons = buttons.push(Space::new().width(Length::Fill)).push(secondary("Закрыть", Some(Message::MenuClose)));
+
+        let body = body.push(buttons).padding(iced::Padding::ZERO.right(14));
+        let tall = WINDOW.lock().unwrap().1 - INFO_MARGIN;
+        let window = reveal(container(ui::scroll(body).style(ui::scroll_still)).width(TUNE_WIDTH).max_height(tall).padding(24).style(ui::popover_faded(alpha)))
+            .scale(0.94 + 0.06 * alpha, 0.5, 0.5)
+            .shift(0.0, 10.0 * (1.0 - alpha));
+        let dim = iced::Color::BLACK.scale_alpha(0.6 * alpha);
+        reveal(mouse_area(container(mouse_area(window).on_press(Message::DialogInput(self.dialog_text.clone()))).center(Length::Fill).style(move |_| container::Style::default().background(dim))).on_press(Message::MenuClose))
+            .inert(!self.dialog_fade.live)
+            .into()
     }
 
     /// Списки окна подмены: треки альбома или треки и альбомы в профиле исполнителя, с
@@ -11433,6 +11869,54 @@ impl App {
                     .spacing(8),
                     group("Без цензуры", vec![toggle("Играть без цензуры", "Треки с запиканными словами играют в оригинале по открытому списку FckCensor, названия и обложки — без цензуры, удалённые треки возвращаются в альбомы. У таких треков значок открытого замка. Уже открытые страницы обновятся при следующем открытии", Some(self.uncensor), Some(Message::UncensorToggle))]),
                     group("Каталог Tune", vec![toggle("Каталог Tune", "Дополнительные треки, альбомы, исполнители и плейлисты из каталога Tune. У таких треков значок T. Уже открытые страницы обновятся при следующем открытии", Some(self.catalog), Some(Message::CatalogToggle))]),
+                    {
+                        let vk_status = match &self.vk_account {
+                            Some(name) => format!("Подключён аккаунт: {name}"),
+                            None => "Поиск музыки в ВКонтакте работает после входа в аккаунт".to_string(),
+                        };
+                        let vk_btn = if self.vk_account.is_some() {
+                            link("Отключить", Message::VkDisconnect)
+                        } else if self.vk_connecting {
+                            shine(button(text("Открываем…")).padding([9, 18]).style(ui::secondary), 20.0)
+                        } else {
+                            link("Подключить", Message::VkConnect)
+                        };
+                        let vk_row = container(
+                            row![
+                                column![text("ВКонтакте").color(ui::c().text), text(vk_status).size(13).color(ui::c().muted)].spacing(2).width(Length::Fill),
+                                vk_btn,
+                            ]
+                            .spacing(16)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding(8);
+                        let cache_row = container(
+                            row![
+                                column![
+                                    text("Кэш сторонних источников").color(ui::c().text),
+                                    text("Очищает найденные ссылки и историю вариантов в памяти").size(13).color(ui::c().muted),
+                                ]
+                                .spacing(2)
+                                .width(Length::Fill),
+                                link("Очистить кэш", Message::ExternalClearCache),
+                            ]
+                            .spacing(16)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding(8);
+                        column![
+                            title("Другие сервисы"),
+                            toggle(
+                                "Искать недоступные треки",
+                                "Если трек недоступен в Яндексе или не запускается, Tune найдёт его в других сервисах (SoundCloud, YouTube Music, ВКонтакте и др.)",
+                                Some(self.external_fallback),
+                                Some(Message::ExternalFallbackToggle),
+                            ),
+                            vk_row,
+                            cache_row,
+                        ]
+                        .spacing(8)
+                    },
                     group("Моя волна", vec![
                         toggle("Свои треки в «Моей волне»", "Загруженные вами треки из «Мне нравится» иногда попадаются в волне, но не два раза подряд и без повторов", Some(self.own_in_wave), Some(Message::OwnInWaveToggle)),
                         toggle("Удалённые треки в «Моей волне»", "Треки, которые Яндекс удалил, а «Без цензуры» вернул, попадаются в волне по вашему вкусу: Tune сам оценивает исполнителей по лайкам, пропускам и похожим. Не чаще одного на 10–15 треков, без повторов неделю", Some(self.restored_in_wave), Some(Message::RestoredInWaveToggle)),
@@ -11522,7 +12006,7 @@ impl App {
         block.push(actions.wrap().vertical_spacing(8)).push(auto).into()
     }
 
-    /// «Кастомизация»: темы карточками с превью, настройки выбранной темы и Liquid Glass.
+    /// «Кастомизация»: темы оформления и визуализаторы на панели трека.
     fn view_customize(&self) -> Element<'_, Message> {
         let title = |label| text(label).size(20).font(ui::font_medium()).color(ui::c().text);
         let toggle = |label: &'static str, about: &'static str, on: bool, press: Option<Message>| -> Element<'_, Message> {
@@ -11539,54 +12023,431 @@ impl App {
             .align_y(Alignment::Center);
             container(line).padding(8).into()
         };
-        let cards = Skin::ALL.into_iter().fold(row![].spacing(16), |cards, skin| cards.push(self.skin_card(skin)));
-        let mut settings = column![].spacing(28);
-        if self.skin == Skin::Standard {
-            let choice = |label, chosen, press| shine(button(text(label)).padding([9, 18]).style(if chosen { ui::accent } else { ui::secondary }).on_press(press), 20.0);
-            let looks = Look::ALL.into_iter().fold(row![].spacing(8), |line, look| line.push(choice(look.label(), look == self.look, Message::LookSet(look))));
-            settings = settings.push(column![title("Цвета"), looks].spacing(12));
-        }
-        if self.skin.has_backdrop() {
-            let spec = skin::spec(self.skin);
-            let prefs = self.themes.get(self.skin);
-            let percent = |value: f32| format!("{:.0}%", value * 100.0);
-            let points = |value: f32, max: f32| if value * max < 0.5 { "Нет".to_string() } else { format!("{:.0} точек", value * max) };
-            let mut section = column![title(self.skin.label())].spacing(8);
-            if spec.has_live_video {
-                section = section.push(toggle("Живой фон", "Аквариум с обложки sqwore плывёт на фоне. Выключите, если не хватает мощности: останется один кадр", prefs.live, Some(Message::ThemeToggle(ThemeSwitch::Live))));
-            }
-            if !matches!(spec.particles, video::Particles::None) {
-                section = section.push(toggle(spec.particles_label, spec.particles_about, prefs.particles, Some(Message::ThemeToggle(ThemeSwitch::Particles))));
-            }
-            if spec.eyes_reactive {
-                section = section.push(toggle("Глаза под музыку", "Глаза Сакуи и луна вспыхивают и дышат в такт музыке", prefs.reactive, Some(Message::ThemeToggle(ThemeSwitch::Reactive))));
-            }
-            section = section
-                .push(knob("Затемнение фона", percent(prefs.dim), prefs.dim, |v| Message::ThemeSet(ThemeKnob::Dim, v)))
-                .push(knob("Размытие фона", points(prefs.backdrop_blur, BACKDROP_BLUR_MAX), prefs.backdrop_blur, |v| Message::ThemeSet(ThemeKnob::BackdropBlur, v)))
-                .push(knob("Размытие панелей", points(prefs.panel_blur, PANEL_BLUR_MAX), prefs.panel_blur, |v| Message::ThemeSet(ThemeKnob::PanelBlur, v)))
-                .push(knob("Плотность панелей", percent(prefs.panel_density), prefs.panel_density, |v| Message::ThemeSet(ThemeKnob::PanelDensity, v)));
-            settings = settings.push(section);
 
-            let mut glass = column![
-                title("Liquid Glass"),
-                toggle("Liquid Glass", "Панели как стекло Apple: края преломляют фон, цвета на кромке расслаиваются, сверху блик", self.glass.on, Some(Message::GlassToggle)),
+        let body: Element<'_, Message> = match self.customize_tab {
+            CustomizeTab::Themes => {
+                let cards = Skin::ALL.into_iter().fold(row![].spacing(16), |cards, skin| cards.push(self.skin_card(skin)));
+                let mut settings = column![].spacing(28);
+                if self.skin == Skin::Standard {
+                    let choice = |label, chosen, press| shine(button(text(label)).padding([9, 18]).style(if chosen { ui::accent } else { ui::secondary }).on_press(press), 20.0);
+                    let looks = Look::ALL.into_iter().fold(row![].spacing(8), |line, look| line.push(choice(look.label(), look == self.look, Message::LookSet(look))));
+                    settings = settings.push(column![title("Цвета"), looks].spacing(12));
+                }
+                if self.skin.has_backdrop() {
+                    let spec = skin::spec(self.skin);
+                    let prefs = self.themes.get(self.skin);
+                    let percent = |value: f32| format!("{:.0}%", value * 100.0);
+                    let points = |value: f32, max: f32| if value * max < 0.5 { "Нет".to_string() } else { format!("{:.0} точек", value * max) };
+                    let mut section = column![title(self.skin.label())].spacing(8);
+                    if spec.has_live_video {
+                        section = section.push(toggle("Живой фон", "Аквариум с обложки sqwore плывёт на фоне. Выключите, если не хватает мощности: останется один кадр", prefs.live, Some(Message::ThemeToggle(ThemeSwitch::Live))));
+                    }
+                    if !matches!(spec.particles, video::Particles::None) {
+                        section = section.push(toggle(spec.particles_label, spec.particles_about, prefs.particles, Some(Message::ThemeToggle(ThemeSwitch::Particles))));
+                    }
+                    if spec.eyes_reactive {
+                        section = section.push(toggle("Глаза под музыку", "Глаза Сакуи и луна вспыхивают и дышат в такт музыке", prefs.reactive, Some(Message::ThemeToggle(ThemeSwitch::Reactive))));
+                    }
+                    section = section
+                        .push(knob("Затемнение фона", percent(prefs.dim), prefs.dim, |v| Message::ThemeSet(ThemeKnob::Dim, v)))
+                        .push(knob("Размытие фона", points(prefs.backdrop_blur, BACKDROP_BLUR_MAX), prefs.backdrop_blur, |v| Message::ThemeSet(ThemeKnob::BackdropBlur, v)))
+                        .push(knob("Размытие панелей", points(prefs.panel_blur, PANEL_BLUR_MAX), prefs.panel_blur, |v| Message::ThemeSet(ThemeKnob::PanelBlur, v)))
+                        .push(knob("Плотность панелей", percent(prefs.panel_density), prefs.panel_density, |v| Message::ThemeSet(ThemeKnob::PanelDensity, v)));
+                    settings = settings.push(section);
+
+                    let mut glass = column![
+                        title("Liquid Glass"),
+                        toggle("Liquid Glass", "Панели как стекло Apple: края преломляют фон, цвета на кромке расслаиваются, сверху блик", self.glass.on, Some(Message::GlassToggle)),
+                    ]
+                    .spacing(8);
+                    if self.glass.on {
+                        glass = glass.push(knob("Сила преломления", format!("{:.0}%", self.glass.strength * 100.0), self.glass.strength, |v| Message::ThemeSet(ThemeKnob::GlassStrength, v)));
+                    }
+                    settings = settings.push(glass);
+                }
+                column![
+                    column![title("Темы"), cards.wrap().vertical_spacing(16)].spacing(12).width(Length::Fill),
+                    container(settings).max_width(760),
+                ]
+                .spacing(28)
+                .width(Length::Fill)
+                .into()
+            }
+            CustomizeTab::Visualizers => self.view_visualizers(),
+        };
+
+        let tabs = CustomizeTab::ALL.into_iter().fold(row![].spacing(8), |tabs, tab| {
+            tabs.push(shine(button(text(tab.label()).wrapping(Wrapping::None)).padding([7, 16]).style(ui::chip(tab == self.customize_tab)).on_press(Message::CustomizeTabSet(tab)), 18.0))
+        });
+        let head = column![text("Кастомизация").size(36).font(ui::font_headline()).color(ui::c().text), tabs.wrap().vertical_spacing(8)].spacing(16);
+        let scroll = ui::scroll(container(body).width(Length::Fill).padding(Padding::ZERO.right(20))).id(LIST).on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset().y)).width(Length::Fill).height(Length::Fill);
+        column![head, scroll].spacing(24).height(Length::Fill).into()
+    }
+
+    fn view_visualizer(&self, preview: bool) -> Element<'_, Message> {
+        let norm_gain = if self.normalize {
+            self.current_track().and_then(|t| t.loudness).map_or(1.0, loudness_gain)
+        } else {
+            1.0
+        };
+        let gain = if self.muted { 1.0 } else { (self.volume * norm_gain).max(0.05) };
+        let vis = visualizer::Visualizer {
+            prefs: self.visualizer,
+            spectrum: self.player.as_ref().map(Player::vis_spectrum_handle),
+            playing: self.is_playing(),
+            gain,
+            accent: ui::c().accent,
+            cover: self.full_target(),
+            preview,
+        };
+        canvas(vis).width(Length::Fill).height(Length::Fill).into()
+    }
+
+    fn view_visualizers(&self) -> Element<'_, Message> {
+        let prefs = self.visualizer;
+        let title = |label| text(label).size(20).font(ui::font_medium()).color(ui::c().text);
+        let with = |change: &dyn Fn(&mut visualizer::Prefs)| {
+            let mut next = prefs;
+            change(&mut next);
+            Message::VisualizerSet(next)
+        };
+        let toggle = |label: &'static str, about: &'static str, on: bool, press: Message| -> Element<'_, Message> {
+            let line = row![
+                column![text(label).color(ui::c().text), text(about).size(13).color(ui::c().muted)]
+                    .spacing(2)
+                    .width(Length::Fill),
+                view_switch(Some(on)),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center);
+            glow(button(line).width(Length::Fill).padding(8).style(ui::row).on_press(press), 8.0)
+        };
+        let choice = |label: &'static str, chosen: bool, press: Message| {
+            shine(button(text(label).size(14)).padding([7, 16]).style(ui::chip(chosen)).on_press(press), 18.0)
+        };
+        let slider_row = |label: &'static str, value_text: String, bar: iced::widget::Slider<'static, f32, Message>| {
+            row![
+                text(label).size(14).color(ui::c().text).width(156),
+                container(bar).width(Length::Fill),
+                text(value_text).size(13).color(ui::c().muted).width(58).align_x(iced::alignment::Horizontal::Right),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+        };
+
+        // Живой предпросмотр панели трека.
+        let mock_cover = container(ui::icon(ui::HEADPHONES, 22.0, ui::c().muted))
+            .center(46)
+            .style(|_| container::Style::default().background(ui::c().tile).border(iced::border::rounded(6)));
+        let mock_line = |w: f32, c: iced::Color| {
+            container(Space::new())
+                .width(w)
+                .height(6)
+                .style(move |_| container::Style::default().background(c).border(iced::border::rounded(3)))
+        };
+        let mock_play = container(ui::icon(if self.is_playing() { ui::PAUSE } else { ui::PLAY }, 18.0, ui::c().on_accent))
+            .center(32)
+            .style(|_| container::Style::default().background(ui::c().accent).border(iced::border::rounded(16)));
+        let mock_bar = row![
+            row![mock_cover, column![mock_line(110.0, ui::c().strong.scale_alpha(0.75)), mock_line(72.0, ui::c().muted.scale_alpha(0.65))].spacing(6)]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            mock_play,
+            Space::new().width(Length::Fill),
+        ]
+        .padding([0, 14])
+        .align_y(Alignment::Center);
+        let preview_box = container(
+            stack![
+                container(self.view_visualizer(true)).width(Length::Fill).height(Length::Fill).clip(true),
+                container(mock_bar).width(Length::Fill).height(Length::Fill).center_y(88.0),
+            ],
+        )
+        .width(Length::Fill)
+        .height(88.0)
+        .style(ui::player)
+        .clip(true);
+
+        // Карточки двух стилей визуализатора.
+        let cards = visualizer::Style::ALL.into_iter().fold(row![].spacing(16), |cards, style| {
+            let chosen = prefs.style == style;
+            let preview = canvas(visualizer::CardPreview {
+                style,
+                accent: ui::c().accent,
+                tile: ui::c().tile,
+            })
+            .width(260)
+            .height(96);
+            let mut name = row![text(style.label()).font(ui::font_medium()).color(ui::c().text)]
+                .spacing(8)
+                .align_y(Alignment::Center);
+            if chosen {
+                name = name.push(
+                    container(text("Выбран").size(12).color(ui::c().on_accent))
+                        .padding([1, 8])
+                        .style(|_| container::Style::default().background(ui::c().accent).border(iced::border::rounded(8))),
+                );
+            }
+            let card = column![
+                container(preview).padding(3).style(move |_| {
+                    container::Style::default().border(iced::Border {
+                        color: if chosen { ui::c().accent } else { iced::Color::TRANSPARENT },
+                        width: 2.0,
+                        radius: 13.0.into(),
+                    })
+                }),
+                name,
+                text(style.description()).size(13).color(ui::c().muted).width(266),
             ]
             .spacing(8);
-            if self.glass.on {
-                glass = glass.push(knob("Сила преломления", format!("{:.0}%", self.glass.strength * 100.0), self.glass.strength, |v| Message::ThemeSet(ThemeKnob::GlassStrength, v)));
-            }
-            settings = settings.push(glass);
+            cards.push(glow(
+                button(card)
+                    .padding(6)
+                    .style(ui::card)
+                    .on_press(with(&|p| {
+                        p.style = style;
+                        p.enabled = true;
+                    })),
+                14.0,
+            ))
+        });
+
+        let color_modes = visualizer::ColorMode::ALL
+            .into_iter()
+            .fold(row![].spacing(8), |line, mode| {
+                line.push(choice(mode.label(), prefs.color_mode == mode, with(&|p| p.color_mode = mode)))
+            })
+            .wrap()
+            .vertical_spacing(8);
+
+        let swatch_row = |selected: [u8; 3], set_color: fn(&mut visualizer::Prefs, [u8; 3])| {
+            visualizer::SWATCHES
+                .into_iter()
+                .fold(row![].spacing(8), |line, (rgb, label)| {
+                    let is_sel = selected == rgb;
+                    let col = iced::Color::from_rgb8(rgb[0], rgb[1], rgb[2]);
+                    let dot = container(Space::new()).width(22).height(22).style(move |_| {
+                        container::Style::default().background(col).border(iced::Border {
+                            color: if is_sel { ui::c().strong } else { iced::Color::TRANSPARENT },
+                            width: if is_sel { 2.0 } else { 0.0 },
+                            radius: 11.0.into(),
+                        })
+                    });
+                    line.push(hint(
+                        button(dot).padding(2).style(ui::ghost).on_press(with(&|p| set_color(p, rgb))),
+                        label,
+                    ))
+                })
+                .wrap()
+                .vertical_spacing(8)
+        };
+
+        let mut color_block = column![title("Цвет"), color_modes].spacing(12);
+        if matches!(prefs.color_mode, visualizer::ColorMode::Custom | visualizer::ColorMode::Gradient) {
+            let label_a = if prefs.color_mode == visualizer::ColorMode::Gradient { "Первый цвет" } else { "Свой цвет" };
+            color_block = color_block.push(
+                column![
+                    text(label_a).size(14).color(ui::c().text),
+                    row![
+                        swatch_row(prefs.color_a, |p, rgb| p.color_a = rgb),
+                        text_input("#FFCC00", &self.vis_hex_a).on_input(Message::VisualizerHexA).padding([7, 12]).size(14).width(110).style(ui::input),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(8),
+            );
         }
-        let body = column![
-            column![title("Темы"), cards.wrap().vertical_spacing(16)].spacing(12).width(Length::Fill),
-            container(settings).max_width(760),
+        if prefs.color_mode == visualizer::ColorMode::Gradient {
+            color_block = color_block.push(
+                column![
+                    text("Второй цвет").size(14).color(ui::c().text),
+                    row![
+                        swatch_row(prefs.color_b, |p, rgb| p.color_b = rgb),
+                        text_input("#7C5CFF", &self.vis_hex_b).on_input(Message::VisualizerHexB).padding([7, 12]).size(14).width(110).style(ui::input),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(8),
+            );
+        }
+
+        let anchors = visualizer::Anchor::ALL
+            .into_iter()
+            .fold(row![].spacing(8), |line, anchor| {
+                line.push(choice(anchor.label(), prefs.anchor == anchor, with(&|p| p.anchor = anchor)))
+            });
+
+        let height_pct = (prefs.height * 100.0).round();
+        let opacity_pct = (prefs.opacity * 100.0).round();
+        let sens_pct = (prefs.sensitivity * 100.0).round();
+        let smooth_pct = (prefs.smoothness * 100.0).round();
+
+        let general_block = column![
+            title("Общие настройки"),
+            slider_row(
+                "Высота",
+                format!("{height_pct:.0}%"),
+                slider(25.0..=100.0, height_pct, move |v| {
+                    let mut next = prefs;
+                    next.height = (v / 100.0).clamp(0.25, 1.0);
+                    Message::VisualizerSet(next)
+                })
+                .step(1.0)
+                .on_release(Message::VisualizerSave)
+                .style(ui::eq_slider(true, 1.0)),
+            ),
+            slider_row(
+                "Прозрачность",
+                format!("{opacity_pct:.0}%"),
+                slider(10.0..=100.0, opacity_pct, move |v| {
+                    let mut next = prefs;
+                    next.opacity = (v / 100.0).clamp(0.10, 1.0);
+                    Message::VisualizerSet(next)
+                })
+                .step(1.0)
+                .on_release(Message::VisualizerSave)
+                .style(ui::eq_slider(true, 1.0)),
+            ),
+            slider_row(
+                "Отклик",
+                format!("{sens_pct:.0}%"),
+                slider(40.0..=200.0, sens_pct, move |v| {
+                    let mut next = prefs;
+                    next.sensitivity = (v / 100.0).clamp(0.4, 2.0);
+                    Message::VisualizerSet(next)
+                })
+                .step(5.0)
+                .on_release(Message::VisualizerSave)
+                .style(ui::eq_slider(true, 1.0)),
+            ),
+            slider_row(
+                "Плавность",
+                format!("{smooth_pct:.0}%"),
+                slider(0.0..=100.0, smooth_pct, move |v| {
+                    let mut next = prefs;
+                    next.smoothness = (v / 100.0).clamp(0.0, 1.0);
+                    Message::VisualizerSet(next)
+                })
+                .step(1.0)
+                .on_release(Message::VisualizerSave)
+                .style(ui::eq_slider(true, 1.0)),
+            ),
+            row![text("Расположение").size(14).color(ui::c().text).width(156), anchors].spacing(12).align_y(Alignment::Center),
+            toggle("Зеркалирование от центра", "Частоты расходятся симметрично от середины к краям панели", prefs.mirror, with(&|p| p.mirror = !p.mirror)),
+        ]
+        .spacing(12);
+
+        let style_block: Element<'_, Message> = match prefs.style {
+            visualizer::Style::Wave => {
+                let curve_pct = (prefs.wave_smooth * 100.0).round();
+                let layers = [1u8, 2, 3].into_iter().fold(row![].spacing(8), |line, n| {
+                    let label = match n {
+                        1 => "1 слой",
+                        2 => "2 слоя",
+                        _ => "3 слоя",
+                    };
+                    line.push(choice(label, prefs.wave_layers == n, with(&|p| p.wave_layers = n)))
+                });
+                column![
+                    title("Настройки волны"),
+                    toggle("Заливка под волной", "Полупрозрачный градиент между линией волны и краем панели", prefs.wave_fill, with(&|p| p.wave_fill = !p.wave_fill)),
+                    slider_row(
+                        "Толщина линии",
+                        format!("{:.1} px", prefs.wave_stroke),
+                        slider(1.0..=5.0, prefs.wave_stroke, move |v| {
+                            let mut next = prefs;
+                            next.wave_stroke = v.clamp(1.0, 5.0);
+                            Message::VisualizerSet(next)
+                        })
+                        .step(0.25)
+                        .on_release(Message::VisualizerSave)
+                        .style(ui::eq_slider(true, 1.0)),
+                    ),
+                    slider_row(
+                        "Плавность изгибов",
+                        format!("{curve_pct:.0}%"),
+                        slider(0.0..=100.0, curve_pct, move |v| {
+                            let mut next = prefs;
+                            next.wave_smooth = (v / 100.0).clamp(0.0, 1.0);
+                            Message::VisualizerSet(next)
+                        })
+                        .step(1.0)
+                        .on_release(Message::VisualizerSave)
+                        .style(ui::eq_slider(true, 1.0)),
+                    ),
+                    row![text("Слои волны").size(14).color(ui::c().text).width(156), layers].spacing(12).align_y(Alignment::Center),
+                ]
+                .spacing(12)
+                .into()
+            }
+            visualizer::Style::Bars => {
+                let rad_pct = (prefs.bar_radius * 100.0).round();
+                let gap_pct = (prefs.bar_gap * 100.0).round();
+                column![
+                    title("Настройки столбов"),
+                    slider_row(
+                        "Количество столбов",
+                        format!("{}", prefs.bar_count),
+                        slider(16.0..=64.0, f32::from(prefs.bar_count), move |v| {
+                            let mut next = prefs;
+                            next.bar_count = (v.round() as u8).clamp(16, 64);
+                            Message::VisualizerSet(next)
+                        })
+                        .step(2.0)
+                        .on_release(Message::VisualizerSave)
+                        .style(ui::eq_slider(true, 1.0)),
+                    ),
+                    slider_row(
+                        "Скругление углов",
+                        format!("{rad_pct:.0}%"),
+                        slider(0.0..=100.0, rad_pct, move |v| {
+                            let mut next = prefs;
+                            next.bar_radius = (v / 100.0).clamp(0.0, 1.0);
+                            Message::VisualizerSet(next)
+                        })
+                        .step(5.0)
+                        .on_release(Message::VisualizerSave)
+                        .style(ui::eq_slider(true, 1.0)),
+                    ),
+                    slider_row(
+                        "Зазор между столбами",
+                        format!("{gap_pct:.0}%"),
+                        slider(10.0..=70.0, gap_pct, move |v| {
+                            let mut next = prefs;
+                            next.bar_gap = (v / 100.0).clamp(0.10, 0.70);
+                            Message::VisualizerSet(next)
+                        })
+                        .step(5.0)
+                        .on_release(Message::VisualizerSave)
+                        .style(ui::eq_slider(true, 1.0)),
+                    ),
+                    toggle("Пиковые отметки", "Лёгкие отметки сверху, плавно опускающиеся после ударов", prefs.bar_peaks, with(&|p| p.bar_peaks = !p.bar_peaks)),
+                    toggle("Сегментированные столбы", "Разделяет каждый столб на короткие светящиеся блоки", prefs.bar_segmented, with(&|p| p.bar_segmented = !p.bar_segmented)),
+                ]
+                .spacing(12)
+                .into()
+            }
+        };
+
+        let mut page = column![
+            column![
+                title("Визуализатор"),
+                toggle("Показывать на панели трека", "Рисует живой отклик на музыку позади кнопок нижней панели плеера", prefs.enabled, with(&|p| p.enabled = !p.enabled)),
+            ]
+            .spacing(8),
+            column![title("Предпросмотр"), preview_box].spacing(10),
+            column![title("Стиль"), cards.wrap().vertical_spacing(16)].spacing(12),
         ]
         .spacing(28)
         .width(Length::Fill);
-        let head = text("Кастомизация").size(36).font(ui::font_headline()).color(ui::c().text);
-        let scroll = ui::scroll(container(body).width(Length::Fill).padding(Padding::ZERO.right(20))).id(LIST).on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset().y)).width(Length::Fill).height(Length::Fill);
-        column![head, scroll].spacing(24).height(Length::Fill).into()
+
+        page = page
+            .push(container(column![color_block, general_block, style_block, row![shine(button(text("Сбросить настройки")).padding([9, 18]).style(ui::secondary).on_press(Message::VisualizerReset), 20.0)]].spacing(28)).max_width(760));
+
+        page.into()
     }
 
     /// Карточка темы: уменьшенное окно Tune в её цветах, название и описание.
@@ -11715,7 +12576,7 @@ impl App {
             ].spacing(8))
             .push(column![
                 title("Дополнительно"),
-                labeled("Своё приложение Discord (ID)", "Необязательно: название и так задаётся выше. Пусто — встроенное", field(&prefs.app_id, "1300258490815741952", |p, v| p.app_id = v)),
+                labeled("Своё приложение Discord (ID)", "Необязательно: название и так задаётся выше. Пусто — встроенное", field(&prefs.app_id, "1582990481640394784", |p, v| p.app_id = v)),
             ].spacing(8));
         page.into()
     }
@@ -12929,7 +13790,8 @@ impl App {
         } else {
             self.cover(track, COVER)
         };
-        let (title_color, names_color) = if track.unavailable { (ui::c().muted, ui::c().faint) } else { (ui::c().strong, ui::c().muted) };
+        let playable = self.is_track_playable(track);
+        let (title_color, names_color) = if !playable { (ui::c().muted, ui::c().faint) } else { (ui::c().strong, ui::c().muted) };
         let names: Element<'a, Message> = if let Some(published) = track.published.as_ref().filter(|_| track.remember) {
             fit(published).color(names_color).into()
         } else if track.artist_list.is_empty() {
@@ -12938,7 +13800,7 @@ impl App {
             artist_links(&track.artist_list, 16.0, ui::font(), names_color)
         };
         let names = self.download_mark(track, names);
-        let play = if track.unavailable { Message::Unavailable } else { play };
+        let play = if !playable { Message::Unavailable } else { play };
         let line = row![cover, column![track_title(track, 16.0, ui::font_medium(), title_color, false), names].width(Length::Fill).clip(true)].spacing(12).align_y(Alignment::Center);
         let mut line = self.ugc_mark(track, line).push(self.like_button(track, 20.0));
         // У недоступных треков Яндекс длительности не присылает: вместо «00:00» пустое место той же ширины.
@@ -13123,11 +13985,27 @@ impl App {
             buttons = buttons.push(mode(icon, self.repeat != Repeat::Off, Message::RepeatNext, repeat_hint(self.repeat)));
         }
 
+        let ext_src = external::active_source(&track.id);
         let lyrics = if self.has_lyrics(track) { BAR_TOOL + 6.0 } else { 0.0 };
         let speed = if track.remember || self.speed_control { SPEED_TOOL + 6.0 } else { 0.0 };
-        let tools = lyrics + speed + 3.0 * BAR_TOOL + 12.0;
+        let ext_badge_w = if ext_src.is_some() { 76.0 } else { 0.0 };
+        let tools = lyrics + speed + ext_badge_w + 3.0 * BAR_TOOL + 12.0;
         let slider_room = (zone - tools - BAR_VOLUME_ICON - 14.0).clamp(BAR_SLIDER_MIN, BAR_SLIDER_MAX);
-        let mut right = row![self.view_tools(22.0, true, true)].spacing(8).align_y(Alignment::Center);
+        let mut right = row![].spacing(8).align_y(Alignment::Center);
+        if let Some(src) = ext_src {
+            let chip = hint(
+                shine(
+                    button(text(src.short_name()).size(11).font(ui::font_medium()).color(ui::c().accent))
+                        .padding([3, 9])
+                        .style(ui::chip(false))
+                        .on_press(Message::ExternalPickOpen(track.clone())),
+                    14.0,
+                ),
+                "Сторонний источник — нажать для выбора другого",
+            );
+            right = right.push(chip);
+        }
+        right = right.push(self.view_tools(22.0, true, true));
         // В узком окне скорость и громкость уезжают наверх вместе с названием: внизу им не
         // хватает места.
         if shown < 1.0 {
@@ -13159,14 +14037,24 @@ impl App {
         } else {
             Space::new().height(0).into()
         };
-        let bar = container(column![
+        let inner: Element<'_, Message> = column![
             top,
             container(self.seek_line(track, Length::Fill)).padding([0, 8]).height(SEEK_HEIGHT),
             container(controls).padding([0, 8]).center_y(BAR_HEIGHT - 4.0).width(Length::Fill),
-        ])
+        ]
         .padding(Padding::ZERO.top(4))
-        .width(Length::Fill)
-        .style(ui::player);
+        .into();
+        let body: Element<'_, Message> = if self.visualizer.enabled && !self.lite {
+            stack![inner]
+                .push_under(container(self.view_visualizer(false)).width(Length::Fill).height(Length::Fill).clip(true))
+                .into()
+        } else {
+            inner
+        };
+        let bar = container(body)
+            .width(Length::Fill)
+            .style(ui::player)
+            .clip(true);
         if !self.volume_wheel {
             return Some(bar.into());
         }
@@ -14071,6 +14959,13 @@ fn view_switch<'a>(state: Option<bool>) -> Element<'a, Message> {
 fn login_window() -> bool {
     std::env::current_exe()
         .and_then(|exe| std::process::Command::new(exe).arg("--login").status())
+        .is_ok_and(|status| status.success())
+}
+
+/// Запускает окно входа ВКонтакте отдельным процессом и ждёт его закрытия.
+fn vk_login_window() -> bool {
+    std::env::current_exe()
+        .and_then(|exe| std::process::Command::new(exe).arg("--vk-login").status())
         .is_ok_and(|status| status.success())
 }
 
@@ -14983,6 +15878,9 @@ fn main() -> iced::Result {
     args.retain(|arg| !arg.starts_with(RESTART_FLAG) && arg != MINIMIZED_FLAG);
     if args.get(1).is_some_and(|flag| flag == "--login") {
         login::run();
+    }
+    if args.get(1).is_some_and(|flag| flag == "--vk-login") {
+        login::run_vk();
     }
     if args.get(1).is_some_and(|flag| flag == "--uninstall") {
         uninstall();

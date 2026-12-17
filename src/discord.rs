@@ -2,8 +2,8 @@
 //!
 //! Работает в своём потоке: приложение присылает трек, поток держит связь с Discord на этом
 //! компьютере (именованный канал `discord-ipc-N`) и сам подключается заново, если Discord
-//! запустили позже или перезапустили. Своё приложение Discord регистрировать не нужно:
-//! название активности задаётся полем `name`, картинки — ссылками.
+//! запустили позже или перезапустили. Название активности задаётся полем `name`,
+//! картинки — ссылками, а иконка самого приложения в Discord берётся из `DEFAULT_APP_ID`.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -14,9 +14,9 @@ use serde_json::{json, Value};
 
 use crate::api;
 
-/// Приложение Discord по умолчанию — то же, что у Tune Client. Его название не видно:
-/// Tune подставляет своё.
-const DEFAULT_APP_ID: &str = "1300258490815741952";
+/// Официальное приложение Tune Music в Discord Developer Portal (его App Icon
+/// отображается в карточках активности; название подменяется полем `name`).
+const DEFAULT_APP_ID: &str = "1582990481640394784";
 pub const TUNE_SITE: &str = "https://tune-music.github.io/";
 /// Значок Tune: Discord берёт картинки только по ссылке.
 const TUNE_ICON: &str = "https://raw.githubusercontent.com/tune-music/tune-native/main/assets/tune.png";

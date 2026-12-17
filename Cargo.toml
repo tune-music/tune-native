@@ -1,6 +1,6 @@
 [package]
 name = "tune-native"
-version = "0.1.10"
+version = "0.1.11"
 description = "Нативный клиент Яндекс Музыки на Rust"
 edition = "2021"
 license = "GPL-3.0-only"
@@ -10,6 +10,7 @@ publish = false
 aes = "0.9.3"
 base64 = "0.23.1"
 ctr = "0.10.1"
+des = "0.8"
 flate2 = "1.1.10"
 hmac = "0.13.0"
 # Та же версия, что внутри iced: обложки распаковываются в фоне, а не во время отрисовки кадра.

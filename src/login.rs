@@ -2,8 +2,10 @@
 //! music-application://desktop/oauth. Окно входа живёт в отдельном процессе: когда он
 //! закрывается, память WebView2 освобождается, а основное окно о нём не знает.
 
+use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::time::{Duration, Instant};
 
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
@@ -71,6 +73,84 @@ pub fn run() -> ! {
         *flow = ControlFlow::Wait;
         if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
             std::process::exit(1);
+        }
+    })
+}
+
+fn vk_host_allowed(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#', ':']).next().unwrap_or_default().to_ascii_lowercase();
+    host == "vk.ru"
+        || host.ends_with(".vk.ru")
+        || host == "vk.com"
+        || host.ends_with(".vk.com")
+        || host == "vk.me"
+        || host.ends_with(".vk.me")
+}
+
+/// Показывает окно входа ВКонтакте и завершает процесс: 0 — сессия сохранена, 1 — вход отменён.
+pub fn run_vk() -> ! {
+    let event_loop = EventLoop::new();
+    let window = WindowBuilder::new()
+        .with_title("Вход ВКонтакте")
+        .with_inner_size(LogicalSize::new(480.0, 720.0))
+        .build(&event_loop)
+        .expect("окно входа ВКонтакте");
+    let vk_dir = api::data_dir().join("vk_login");
+    let _ = std::fs::remove_dir_all(&vk_dir);
+    let mut context = WebContext::new(Some(vk_dir));
+    let webview = WebViewBuilder::new_with_web_context(&mut context)
+        .with_url("https://m.vk.ru/")
+        .with_navigation_handler(|url| vk_host_allowed(&url))
+        .build(&window)
+        .expect("WebView2 для входа ВКонтакте");
+    let vk_urls = [
+        "https://vk.ru/",
+        "https://m.vk.ru/",
+        "https://login.vk.ru/",
+        "https://id.vk.ru/",
+        "https://vk.com/",
+        "https://m.vk.com/",
+        "https://login.vk.com/",
+        "https://id.vk.com/",
+    ];
+    let mut next_poll = Instant::now() + Duration::from_secs(1);
+    let mut checking = false;
+    event_loop.run(move |event, _, flow| {
+        *flow = ControlFlow::WaitUntil(next_poll);
+        if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
+            std::process::exit(1);
+        }
+        if Instant::now() >= next_poll && !checking {
+            next_poll = Instant::now() + Duration::from_millis(1200);
+            let mut merged = BTreeMap::new();
+            for base in vk_urls {
+                if let Ok(cookies) = webview.cookies_for_url(base) {
+                    for c in cookies {
+                        if !c.value().is_empty() {
+                            merged.insert(c.name().to_string(), c.value().to_string());
+                        }
+                    }
+                }
+            }
+            let has_sid = merged.contains_key("remixsid")
+                || merged.contains_key("remixdsid")
+                || merged.contains_key("remixnsid");
+            if has_sid {
+                checking = true;
+                let cookie_header: String = merged
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                if let Some(session) = crate::external::exchange_vk_web_token(&cookie_header) {
+                    crate::external::save_vk_session(session);
+                    std::process::exit(0);
+                }
+                checking = false;
+            }
         }
     })
 }

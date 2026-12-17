@@ -33,6 +33,7 @@ pub struct Saved {
     pub source_url: Option<String>,
     pub audio_rev: Option<String>,
     pub audio_duration_ms: Option<u64>,
+    pub external_source: Option<String>,
 }
 
 impl Saved {
@@ -76,6 +77,9 @@ fn value(saved: &Saved) -> Value {
     if let Some(dur) = saved.audio_duration_ms {
         obj["audio_duration_ms"] = json!(dur);
     }
+    if let Some(ext) = &saved.external_source {
+        obj["external_source"] = Value::String(ext.clone());
+    }
     obj
 }
 
@@ -89,6 +93,7 @@ fn from(v: &Value) -> Option<Saved> {
         source_url: v["source_url"].as_str().map(str::to_string),
         audio_rev: v["audio_rev"].as_str().map(str::to_string),
         audio_duration_ms: v["audio_duration_ms"].as_u64().filter(|&d| d > 0),
+        external_source: v["external_source"].as_str().map(str::to_string),
     })
 }
 
@@ -113,13 +118,68 @@ pub fn save(list: &[Saved]) {
 
 /// Качает трек целиком в выбранном качестве вместе с обложкой. Блокирует поток.
 pub fn download(track: &Track, quality: &str, token: &str) -> Result<Saved, String> {
+    download_with_external(track, quality, token, false)
+}
+
+pub fn download_with_external(track: &Track, quality: &str, token: &str, allow_external: bool) -> Result<Saved, String> {
     fs::create_dir_all(dir()).map_err(|_| "Не удалось создать папку для скачанного".to_string())?;
     let refreshed = crate::uncensor::refresh_track_metadata(track);
     let source_url = crate::uncensor::canonical_audio_url(&refreshed.id);
     let audio_rev = crate::uncensor::canonical_audio_rev(&refreshed.id);
     let audio_duration_ms = crate::uncensor::canonical_audio_duration_ms(&refreshed.id)
         .or_else(|| Some(refreshed.duration.as_millis() as u64).filter(|&d| d > 0));
-    let info = api::file_info(&refreshed.id, quality, token)?;
+    let part = dir().join(format!("{}.part", safe(&refreshed.id)));
+
+    if let Some((pinned_path, pinned_codec, pinned_src)) = crate::external::pinned_file(&refreshed.id) {
+        let bytes = fs::copy(&pinned_path, &part).map_err(|_| "Не удалось скопировать трек".to_string())?;
+        let saved = Saved {
+            track: Track { batch: None, ..refreshed.clone() },
+            codec: pinned_codec,
+            bitrate: 0,
+            quality: "external".into(),
+            bytes,
+            source_url: None,
+            audio_rev: None,
+            audio_duration_ms,
+            external_source: Some(pinned_src.code().to_string()),
+        };
+        fs::rename(&part, saved.path()).map_err(|_| "Не удалось сохранить файл трека".to_string())?;
+        if let Some(picture) = refreshed.cover.as_deref().and_then(|uri| api::cover(uri, COVER_SIZE)) {
+            let _ = fs::write(cover_path(&refreshed.id), picture);
+        }
+        return Ok(saved);
+    }
+
+    let try_external = |refreshed: &Track| -> Result<Saved, String> {
+        let (codec, ext_src, _) = crate::external::resolve_and_download(refreshed, &part)?;
+        let bytes = fs::metadata(&part).map_err(|e| e.to_string())?.len();
+        let saved = Saved {
+            track: Track { batch: None, ..refreshed.clone() },
+            codec,
+            bitrate: 0,
+            quality: "external".into(),
+            bytes,
+            source_url: None,
+            audio_rev: None,
+            audio_duration_ms,
+            external_source: Some(ext_src.code().to_string()),
+        };
+        fs::rename(&part, saved.path()).map_err(|_| "Не удалось сохранить файл трека".to_string())?;
+        if let Some(picture) = refreshed.cover.as_deref().and_then(|uri| api::cover(uri, COVER_SIZE)) {
+            let _ = fs::write(cover_path(&refreshed.id), picture);
+        }
+        Ok(saved)
+    };
+
+    if refreshed.unavailable && allow_external && crate::uncensor::file(&refreshed.id).is_none() {
+        return try_external(&refreshed);
+    }
+
+    let info = match api::file_info(&refreshed.id, quality, token) {
+        Ok(info) => info,
+        Err(err) if allow_external && !err.contains("401") => return try_external(&refreshed),
+        Err(err) => return Err(err),
+    };
     let saved = Saved {
         track: Track { batch: None, ..refreshed.clone() },
         codec: info.codec.clone(),
@@ -129,12 +189,15 @@ pub fn download(track: &Track, quality: &str, token: &str) -> Result<Saved, Stri
         source_url,
         audio_rev,
         audio_duration_ms,
+        external_source: None,
     };
-    let part = dir().join(format!("{}.part", safe(&refreshed.id)));
     let bytes = match crate::player::save_file(&info, &part) {
         Ok(bytes) => bytes,
         Err(e) => {
             let _ = fs::remove_file(&part);
+            if allow_external && !e.contains("401") {
+                return try_external(&refreshed);
+            }
             return Err(e);
         }
     };

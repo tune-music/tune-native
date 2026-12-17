@@ -268,12 +268,15 @@ pub struct Player {
     device_lost: Sender<()>,
     levels: Arc<[AtomicU32; 3]>,
     spectrum: Arc<[AtomicU32; SPECTRUM_BANDS]>,
+    vis_spectrum: Arc<[AtomicU32; VIS_BANDS]>,
     want_levels: Arc<AtomicBool>,
     want_spectrum: Arc<AtomicBool>,
 }
 
 /// Число частотных полос для 16-полосного анализатора спектра (клавиатурный эквалайзер).
 pub const SPECTRUM_BANDS: usize = 16;
+/// Число полос для визуализаторов панели трека.
+pub const VIS_BANDS: usize = 48;
 const FFT_SIZE: usize = 1024;
 const FFT_HOP: usize = 512;
 
@@ -351,10 +354,13 @@ struct Spectrum {
     band_ranges: [(usize, usize); SPECTRUM_BANDS],
     smoothed: [f32; SPECTRUM_BANDS],
     out: Arc<[AtomicU32; SPECTRUM_BANDS]>,
+    vis_bins: [(f32, f32); VIS_BANDS],
+    vis_smoothed: [f32; VIS_BANDS],
+    vis_out: Arc<[AtomicU32; VIS_BANDS]>,
 }
 
 impl Spectrum {
-    fn new(channels: ChannelCount, rate: SampleRate, out: Arc<[AtomicU32; SPECTRUM_BANDS]>) -> Self {
+    fn new(channels: ChannelCount, rate: SampleRate, out: Arc<[AtomicU32; SPECTRUM_BANDS]>, vis_out: Arc<[AtomicU32; VIS_BANDS]>) -> Self {
         let rate_f = rate.get().max(8000) as f32;
         let window = std::array::from_fn(|i| {
             let phase = std::f32::consts::TAU * i as f32 / (FFT_SIZE - 1) as f32;
@@ -377,6 +383,12 @@ impl Spectrum {
             *slot = (start, end);
             prev_end = (end + 1).min(max_bin);
         }
+        let vis_ratio = (f_max / f_min).powf(1.0 / VIS_BANDS as f32);
+        let vis_bins = std::array::from_fn(|band| {
+            let lo = (f_min * vis_ratio.powi(band as i32) / bin_hz).clamp(1.0, max_bin as f32);
+            let hi = (f_min * vis_ratio.powi(band as i32 + 1) / bin_hz).clamp(lo, max_bin as f32);
+            (lo, hi)
+        });
         Self {
             channels: channels.get().max(1),
             channel: 0,
@@ -389,6 +401,9 @@ impl Spectrum {
             band_ranges,
             smoothed: [0.0; SPECTRUM_BANDS],
             out,
+            vis_bins,
+            vis_smoothed: [0.0; VIS_BANDS],
+            vis_out,
         }
     }
 
@@ -434,6 +449,34 @@ impl Spectrum {
             let energy = sum_sq.sqrt() * tilt;
             self.smoothed[band] += SMOOTH * (energy - self.smoothed[band]);
             self.out[band].store(self.smoothed[band].to_bits(), Ordering::Relaxed);
+        }
+
+        let max_bin = FFT_SIZE / 2 - 1;
+        for (band, &(lo, hi)) in self.vis_bins.iter().enumerate() {
+            let raw = if hi - lo < 1.0 {
+                let center = 0.5 * (lo + hi);
+                let idx = (center.floor() as usize).clamp(1, max_bin - 1);
+                let frac = (center - idx as f32).clamp(0.0, 1.0);
+                let m0 = (self.re[idx] * self.re[idx] + self.im[idx] * self.im[idx]).sqrt() / norm;
+                let m1 = (self.re[idx + 1] * self.re[idx + 1] + self.im[idx + 1] * self.im[idx + 1]).sqrt() / norm;
+                m0 + (m1 - m0) * frac
+            } else {
+                let start = (lo.floor() as usize).clamp(1, max_bin);
+                let end = (hi.ceil() as usize).clamp(start, max_bin);
+                let count = (end - start + 1) as f32;
+                let mut sum_sq = 0.0f32;
+                for bin in start..=end {
+                    let r = self.re[bin];
+                    let im = self.im[bin];
+                    let mag = (r * r + im * im).sqrt() / norm;
+                    sum_sq += mag * mag;
+                }
+                (sum_sq / count).sqrt()
+            };
+            let tilt = 1.0 + (band as f32 / (VIS_BANDS - 1) as f32) * 2.2;
+            let energy = raw * tilt;
+            self.vis_smoothed[band] += 0.55 * (energy - self.vis_smoothed[band]);
+            self.vis_out[band].store(self.vis_smoothed[band].to_bits(), Ordering::Relaxed);
         }
     }
 }
@@ -736,9 +779,10 @@ impl Player {
         let (mixer, source) = rodio::mixer::mixer(channels, rate);
         let levels: Arc<[AtomicU32; 3]> = Arc::default();
         let spectrum: Arc<[AtomicU32; SPECTRUM_BANDS]> = Arc::default();
+        let vis_spectrum: Arc<[AtomicU32; VIS_BANDS]> = Arc::new(std::array::from_fn(|_| AtomicU32::new(0)));
         let want_levels: Arc<AtomicBool> = Arc::default();
         let want_spectrum: Arc<AtomicBool> = Arc::default();
-        let relay = Relay { source: Arc::new(Mutex::new((source, Bands::new(channels, rate, levels.clone()), Spectrum::new(channels, rate, spectrum.clone())))), channels, rate, want_levels: want_levels.clone(), want_spectrum: want_spectrum.clone() };
+        let relay = Relay { source: Arc::new(Mutex::new((source, Bands::new(channels, rate, levels.clone()), Spectrum::new(channels, rate, spectrum.clone(), vis_spectrum.clone())))), channels, rate, want_levels: want_levels.clone(), want_spectrum: want_spectrum.clone() };
         device.mixer().add(relay.clone());
         let outputs = [rodio::Player::connect_new(&mixer), rodio::Player::connect_new(&mixer)];
         let slot = Arc::new(Mutex::new(Some(SendDevice(device))));
@@ -764,9 +808,14 @@ impl Player {
             device_lost: signal,
             levels,
             spectrum,
+            vis_spectrum,
             want_levels,
             want_spectrum,
         })
+    }
+
+    pub fn temp_file_path(generation: u64) -> PathBuf {
+        Self::temp_path(generation)
     }
 
     fn temp_path(generation: u64) -> PathBuf {
@@ -852,6 +901,12 @@ impl Player {
         progress.finished.store(true, Ordering::Release);
         *self.current.lock().unwrap() = Some(progress.clone());
         self.start(generation, track_id, path, progress, len, codec)
+    }
+
+    /// Играет временный файл с диска и удаляет его после остановки или перехода.
+    pub fn play_temp_file_for(&self, generation: u64, track_id: Option<&str>, path: PathBuf, codec: &str) -> Result<(), String> {
+        *self.current_file.lock().unwrap() = Some(path.clone());
+        self.play_file_for(generation, track_id, &path, codec)
     }
 
     /// Начинает качать следующий трек заранее, чтобы он зазвучал без паузы.
@@ -958,6 +1013,10 @@ impl Player {
 
     pub fn spectrum_handle(&self) -> Arc<[AtomicU32; SPECTRUM_BANDS]> {
         self.spectrum.clone()
+    }
+
+    pub fn vis_spectrum_handle(&self) -> Arc<[AtomicU32; VIS_BANDS]> {
+        self.vis_spectrum.clone()
     }
 
     pub fn set_analysis(&self, levels: bool, spectrum: bool) {
@@ -1129,8 +1188,9 @@ Content-Length: 1000
         use std::num::NonZeroU16;
         use std::num::NonZeroU32;
         let out: Arc<[AtomicU32; SPECTRUM_BANDS]> = Arc::default();
+        let vis_out: Arc<[AtomicU32; VIS_BANDS]> = Arc::new(std::array::from_fn(|_| AtomicU32::new(0)));
         let rate = 44_100u32;
-        let mut spec = Spectrum::new(NonZeroU16::new(1).unwrap(), NonZeroU32::new(rate).unwrap(), out.clone());
+        let mut spec = Spectrum::new(NonZeroU16::new(1).unwrap(), NonZeroU32::new(rate).unwrap(), out.clone(), vis_out.clone());
         for i in 0..(FFT_SIZE * 4) {
             let s = (std::f32::consts::TAU * 440.0 * i as f32 / rate as f32).sin();
             spec.push(s);
@@ -1146,14 +1206,18 @@ Content-Length: 1000
         assert!(bands[peak_band] > 0.3, "expected strong peak, got {}", bands[peak_band]);
         assert!(bands[0] < 0.05, "expected low band near zero, got {}", bands[0]);
         assert!(bands[SPECTRUM_BANDS - 1] < 0.05, "expected high band near zero, got {}", bands[SPECTRUM_BANDS - 1]);
+        let vis_bands: [f32; VIS_BANDS] = std::array::from_fn(|i| f32::from_bits(vis_out[i].load(Ordering::Relaxed)));
+        let vis_peak = vis_bands.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap();
+        assert!((14..=24).contains(&vis_peak), "440 Hz vis peaked at band {vis_peak}: {vis_bands:?}");
     }
 
     #[test]
     fn spectrum_wideband_energy_not_crushed() {
         use std::num::{NonZeroU16, NonZeroU32};
         let out: Arc<[AtomicU32; SPECTRUM_BANDS]> = Arc::default();
+        let vis_out: Arc<[AtomicU32; VIS_BANDS]> = Arc::new(std::array::from_fn(|_| AtomicU32::new(0)));
         let rate = 44_100u32;
-        let mut spec = Spectrum::new(NonZeroU16::new(1).unwrap(), NonZeroU32::new(rate).unwrap(), out.clone());
+        let mut spec = Spectrum::new(NonZeroU16::new(1).unwrap(), NonZeroU32::new(rate).unwrap(), out.clone(), vis_out);
         for i in 0..(FFT_SIZE * 4) {
             let t = i as f32 / rate as f32;
             let s = 0.2 * (std::f32::consts::TAU * 90.0 * t).sin()
