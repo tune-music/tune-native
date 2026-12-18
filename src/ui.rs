@@ -323,6 +323,7 @@ pub const MORE: Glyph = Glyph { path: "M6 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm6 0a2 
 pub const ALBUM: Glyph = Glyph { path: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 14a4 4 0 1 1 0-8 4 4 0 0 1 0 8zm0-5a1 1 0 1 0 0 2 1 1 0 0 0 0-2z", original: "album_xs", selected: "" };
 pub const ARTIST: Glyph = Glyph { path: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z", original: "artist_xxs", selected: "" };
 pub const LINK: Glyph = Glyph { path: "M3.9 12a3.1 3.1 0 0 1 3.1-3.1h4V7H7a5 5 0 0 0 0 10h4v-1.9H7A3.1 3.1 0 0 1 3.9 12zM8 13h8v-2H8v2zm9-6h-4v1.9h4a3.1 3.1 0 0 1 0 6.2h-4V17h4a5 5 0 0 0 0-10z", original: "chain_xs", selected: "" };
+pub const CODE: Glyph = Glyph { path: "M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z", original: "code_xxs", selected: "" };
 pub const QUEUE_NEXT: Glyph = Glyph { path: "M3 6h13v2H3zm0 5h13v2H3zm0 5h9v2H3zm12-1 6 3.5-6 3.5z", original: "playNext_xxs", selected: "" };
 pub const QUEUE_LAST: Glyph = Glyph { path: "M3 6h18v2H3zm0 5h18v2H3zm0 5h11v2H3zm14-1v3h-3v2h3v3h2v-3h3v-2h-3v-3z", original: "playLast_xxs", selected: "" };
 pub const REPEAT: Glyph = Glyph { path: "M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z", original: "repeat_xs", selected: "" };

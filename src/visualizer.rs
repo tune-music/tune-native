@@ -421,14 +421,16 @@ pub struct Visualizer {
     pub gain: f32,
     pub accent: Color,
     pub cover: Color,
-    pub preview: bool,
 }
 
 pub struct VisState {
+    live: [f32; VIS_BANDS],
     smoothed: [f32; VIS_BANDS],
     peaks: [f32; VIS_BANDS],
     peak_vel: [f32; VIS_BANDS],
     peak_env: f32,
+    play_mix: f32,
+    was_playing: bool,
     phase: f32,
     last: Option<Instant>,
 }
@@ -436,12 +438,108 @@ pub struct VisState {
 impl Default for VisState {
     fn default() -> Self {
         Self {
+            live: [0.0; VIS_BANDS],
             smoothed: [0.0; VIS_BANDS],
             peaks: [0.0; VIS_BANDS],
             peak_vel: [0.0; VIS_BANDS],
             peak_env: 0.15,
+            play_mix: 0.0,
+            was_playing: false,
             phase: 0.0,
             last: None,
+        }
+    }
+}
+
+impl VisState {
+    fn step(
+        &mut self,
+        dt: f32,
+        first_frame: bool,
+        playing: bool,
+        gain: f32,
+        prefs: &Prefs,
+        raw_vals: Option<[f32; VIS_BANDS]>,
+    ) {
+        if first_frame {
+            self.play_mix = if playing { 1.0 } else { 0.0 };
+            self.was_playing = playing;
+        }
+        if playing && !self.was_playing && self.play_mix < 0.05 {
+            self.live = self.smoothed;
+        }
+        self.was_playing = playing;
+        self.phase = (self.phase + dt) % 600.0;
+
+        let target_mix = if playing { 1.0 } else { 0.0 };
+        let mix_rate = if playing { 4.8 } else { 3.0 };
+        self.play_mix += (target_mix - self.play_mix) * (1.0 - (-dt * mix_rate).exp());
+        if (target_mix - self.play_mix).abs() < 0.001 {
+            self.play_mix = target_mix;
+        }
+
+        let base_idle = preview_spectrum(self.phase);
+        let idle: [f32; VIS_BANDS] = std::array::from_fn(|i| (base_idle[i] * prefs.sensitivity).clamp(0.0, 1.0));
+
+        let smooth = prefs.smoothness.clamp(0.0, 1.0);
+        let base_up = (1.0 - smooth * 0.55).clamp(0.25, 1.0);
+        let base_down = (1.0 - smooth * 0.85).clamp(0.05, 0.85);
+        let frames = dt * 60.0;
+        let alpha_up = if base_up >= 0.999 { 1.0 } else { 1.0 - (1.0 - base_up).powf(frames) };
+        let alpha_down = 1.0 - (1.0 - base_down).powf(frames);
+
+        if playing {
+            if let Some(vals) = raw_vals {
+                let norm = 1.0 / gain.max(0.05);
+                let scaled: [f32; VIS_BANDS] = std::array::from_fn(|i| vals[i] * norm);
+                let frame_peak = scaled.iter().copied().fold(0.0f32, f32::max);
+                if frame_peak > self.peak_env {
+                    self.peak_env += (frame_peak - self.peak_env) * (1.0 - (-dt * 15.0).exp());
+                } else {
+                    self.peak_env = (self.peak_env - dt * 0.35 * self.peak_env).max(0.05);
+                }
+                let env = self.peak_env.clamp(0.05, 1.0);
+                for i in 0..VIS_BANDS {
+                    let target = if scaled[i] < 0.003 {
+                        0.0
+                    } else {
+                        ((scaled[i] / env) * prefs.sensitivity).powf(0.75).clamp(0.0, 1.0)
+                    };
+                    let k = if target > self.live[i] { alpha_up } else { alpha_down };
+                    self.live[i] += k * (target - self.live[i]);
+                    if self.live[i] < 0.0005 {
+                        self.live[i] = 0.0;
+                    }
+                }
+            } else {
+                for i in 0..VIS_BANDS {
+                    self.live[i] += alpha_down * (0.0 - self.live[i]);
+                    if self.live[i] < 0.0005 {
+                        self.live[i] = 0.0;
+                    }
+                }
+            }
+        } else {
+            let decay = (-dt * 1.8).exp();
+            for i in 0..VIS_BANDS {
+                self.live[i] *= decay;
+                if self.live[i] < 0.0005 {
+                    self.live[i] = 0.0;
+                }
+            }
+        }
+
+        for i in 0..VIS_BANDS {
+            let blended = self.live[i] * self.play_mix + idle[i] * (1.0 - self.play_mix);
+            self.smoothed[i] = if blended < 0.0005 { 0.0 } else { blended };
+
+            if self.smoothed[i] >= self.peaks[i] {
+                self.peaks[i] = self.smoothed[i];
+                self.peak_vel[i] = 0.0;
+            } else {
+                self.peak_vel[i] += dt * 1.45;
+                self.peaks[i] = (self.peaks[i] - self.peak_vel[i] * dt).max(self.smoothed[i]);
+            }
         }
     }
 }
@@ -453,70 +551,25 @@ impl canvas::Program<Message> for Visualizer {
         let Event::Window(window::Event::RedrawRequested(now)) = event else {
             return None;
         };
+        if !crate::caption::visible() {
+            state.last = None;
+            return None;
+        }
+        let first_frame = state.last.is_none();
         let dt = state
             .last
             .map_or(1.0 / 60.0, |prev| now.duration_since(prev).as_secs_f32().clamp(0.001, 0.05));
         state.last = Some(*now);
-        state.phase = (state.phase + dt) % 600.0;
 
-        let raw = if self.playing {
-            if let Some(handle) = &self.spectrum {
-                let norm = 1.0 / self.gain.max(0.05);
-                let vals: [f32; VIS_BANDS] = std::array::from_fn(|i| {
-                    f32::from_bits(handle[i].load(Ordering::Relaxed)) * norm
-                });
-                let frame_peak = vals.iter().copied().fold(0.0f32, f32::max);
-                if frame_peak > state.peak_env {
-                    state.peak_env += 0.22 * (frame_peak - state.peak_env);
-                } else {
-                    state.peak_env = (state.peak_env - dt * 0.35 * state.peak_env).max(0.05);
-                }
-                let env = state.peak_env.clamp(0.05, 1.0);
-                std::array::from_fn(|i| {
-                    if vals[i] < 0.003 {
-                        0.0
-                    } else {
-                        ((vals[i] / env) * self.prefs.sensitivity).powf(0.75).clamp(0.0, 1.0)
-                    }
-                })
-            } else {
-                [0.0; VIS_BANDS]
-            }
-        } else if self.preview {
-            let base = preview_spectrum(state.phase);
-            std::array::from_fn(|i| (base[i] * self.prefs.sensitivity).clamp(0.0, 1.0))
+        let raw_vals = if self.playing {
+            self.spectrum.as_ref().map(|handle| {
+                std::array::from_fn(|i| f32::from_bits(handle[i].load(Ordering::Relaxed)))
+            })
         } else {
-            [0.0; VIS_BANDS]
-        };
-
-        let smooth = self.prefs.smoothness.clamp(0.0, 1.0);
-        let alpha_up = (1.0 - smooth * 0.55).clamp(0.25, 1.0);
-        let alpha_down = (1.0 - smooth * 0.85).clamp(0.05, 0.85);
-        let mut max_energy = 0.0f32;
-        for i in 0..VIS_BANDS {
-            let target = raw[i];
-            let k = if target > state.smoothed[i] { alpha_up } else { alpha_down };
-            state.smoothed[i] += k * (target - state.smoothed[i]);
-            if state.smoothed[i] < 0.0005 {
-                state.smoothed[i] = 0.0;
-            }
-            max_energy = max_energy.max(state.smoothed[i]);
-
-            if state.smoothed[i] >= state.peaks[i] {
-                state.peaks[i] = state.smoothed[i];
-                state.peak_vel[i] = 0.0;
-            } else {
-                state.peak_vel[i] += dt * 1.45;
-                state.peaks[i] = (state.peaks[i] - state.peak_vel[i] * dt).max(state.smoothed[i]);
-            }
-        }
-
-        if self.playing || self.preview || max_energy > 0.002 {
-            Some(Action::request_redraw_at(*now + FRAME_STEP))
-        } else {
-            state.last = None;
             None
-        }
+        };
+        state.step(dt, first_frame, self.playing, self.gain, &self.prefs, raw_vals);
+        Some(Action::request_redraw_at(*now + FRAME_STEP))
     }
 
     fn draw(&self, state: &VisState, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
@@ -855,5 +908,62 @@ mod tests {
         for i in 0..10 {
             assert!((mirrored[i] - mirrored[19 - i]).abs() < 1e-4, "mismatch at {i}");
         }
+    }
+
+    #[test]
+    fn play_to_pause_transitions_smoothly_to_idle() {
+        let prefs = Prefs::default();
+        let mut state = VisState::default();
+        let loud = [0.8f32; VIS_BANDS];
+        for i in 0..30 {
+            state.step(1.0 / 60.0, i == 0, true, 1.0, &prefs, Some(loud));
+        }
+        let before_pause = state.smoothed[0];
+        assert!(before_pause > 0.5, "expected high live energy, got {before_pause}");
+
+        // Первый кадр паузы: значение меняется плавно, без мгновенного падения в 0.
+        state.step(1.0 / 60.0, false, false, 1.0, &prefs, None);
+        let first_pause = state.smoothed[0];
+        assert!(
+            (before_pause - first_pause).abs() < 0.15 && first_pause > 0.3,
+            "expected smooth first pause frame: before={before_pause}, first={first_pause}"
+        );
+
+        for _ in 0..120 {
+            state.step(1.0 / 60.0, false, false, 1.0, &prefs, None);
+        }
+        let idle = preview_spectrum(state.phase);
+        assert!(state.play_mix < 0.01, "expected play_mix near 0, got {}", state.play_mix);
+        assert!(
+            (state.smoothed[0] - idle[0]).abs() < 0.05,
+            "expected settled idle curve: got {}, idle={}",
+            state.smoothed[0],
+            idle[0]
+        );
+    }
+
+    #[test]
+    fn pause_to_play_transitions_without_zero_dip() {
+        let prefs = Prefs::default();
+        let mut state = VisState::default();
+        for i in 0..30 {
+            state.step(1.0 / 60.0, i == 0, false, 1.0, &prefs, None);
+        }
+        let before_play = state.smoothed[0];
+        assert!(before_play > 0.1, "expected active idle wave before play, got {before_play}");
+
+        // Переход на play с пустым буфером спектра в первые кадры не должен ронять полосы в 0.
+        state.step(1.0 / 60.0, false, true, 1.0, &prefs, Some([0.0; VIS_BANDS]));
+        let first_play = state.smoothed[0];
+        assert!(
+            (first_play - before_play).abs() < 0.1 && first_play > 0.1,
+            "expected no zero dip on resume: before={before_play}, first={first_play}"
+        );
+
+        let loud = [0.75f32; VIS_BANDS];
+        for _ in 0..90 {
+            state.step(1.0 / 60.0, false, true, 1.0, &prefs, Some(loud));
+        }
+        assert!(state.play_mix > 0.99, "expected play_mix near 1, got {}", state.play_mix);
     }
 }

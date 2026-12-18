@@ -238,6 +238,15 @@ fn write_json_file(name: &str, value: &Value) {
     }
 }
 
+fn load_vk_session_from_disk() -> Option<VkSession> {
+    let v = read_json_file("vk_session.json")?;
+    let cookie = v["cookie"].as_str().unwrap_or_default().to_string();
+    let token = v["token"].as_str().unwrap_or_default().to_string();
+    let expires_sec = v["expiresSec"].as_u64().unwrap_or(0);
+    let user_name = v["userName"].as_str().unwrap_or_default().to_string();
+    (!cookie.is_empty() || !token.is_empty()).then_some(VkSession { cookie, token, expires_sec, user_name })
+}
+
 /// Загружает с диска сессию ВК, закреплённые треки и историю источников.
 pub fn init() {
     let mut st = state().lock().unwrap();
@@ -246,15 +255,7 @@ pub fn init() {
     }
     st.initialized = true;
 
-    if let Some(v) = read_json_file("vk_session.json") {
-        let cookie = v["cookie"].as_str().unwrap_or_default().to_string();
-        let token = v["token"].as_str().unwrap_or_default().to_string();
-        let expires_sec = v["expiresSec"].as_u64().unwrap_or(0);
-        let user_name = v["userName"].as_str().unwrap_or_default().to_string();
-        if !cookie.is_empty() || !token.is_empty() {
-            st.vk_session = Some(VkSession { cookie, token, expires_sec, user_name });
-        }
-    }
+    st.vk_session = load_vk_session_from_disk();
 
     if let Some(v) = read_json_file("sc_client.json") {
         if let (Some(id), Some(at)) = (v["id"].as_str(), v["at"].as_u64()) {
@@ -386,6 +387,16 @@ pub fn vk_account_name() -> Option<String> {
 pub fn has_vk_session() -> bool {
     init();
     state().lock().unwrap().vk_session.as_ref().is_some_and(|s| !s.cookie.is_empty() || !s.token.is_empty())
+}
+
+pub fn reload_vk_session() {
+    init();
+    let _guard = VK_LOCK.lock().unwrap();
+    let loaded = load_vk_session_from_disk();
+    let mut st = state().lock().unwrap();
+    st.vk_session = loaded;
+    st.options_cache.clear();
+    st.negative_cache.clear();
 }
 
 pub fn save_vk_session(session: VkSession) {

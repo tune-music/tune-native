@@ -3749,7 +3749,7 @@ impl App {
                 if list.source == Source::Album {
                     let mut items = link_and_pin(PinRef::Album(list.kind.clone()), format!("https://music.yandex.ru/album/{}", list.kind));
                     if let Some(album) = &self.album {
-                        items.push((ui::LINK, "HTML-код".to_string(), Message::DialogOpen(Dialog::Embed(Embed::album(&album.id, &album.title, &album.artists))), false));
+                        items.push((ui::CODE, "HTML-код".to_string(), Message::DialogOpen(Dialog::Embed(Embed::album(&album.id, &album.title, &album.artists))), false));
                     }
                     if let Some(album) = self.album.as_ref().filter(|album| album.kind != AlbumKind::Music) {
                         let label = if album.finished { "Отметить непрослушанным" } else { "Отметить прослушанным" };
@@ -3763,7 +3763,7 @@ impl App {
                     return items;
                 }
                 let mut items = link_and_pin(PinRef::Playlist(list.owner.clone(), list.kind.clone()), format!("https://music.yandex.ru/users/{}/playlists/{}", list.owner, list.kind));
-                items.push((ui::LINK, "HTML-код".to_string(), Message::DialogOpen(Dialog::Embed(Embed::playlist(&list.owner, &list.kind, &list.title))), false));
+                items.push((ui::CODE, "HTML-код".to_string(), Message::DialogOpen(Dialog::Embed(Embed::playlist(&list.owner, &list.kind, &list.title))), false));
                 items.extend(self.download_item());
                 items.extend(self.uc_item());
                 if self.is_own(list) {
@@ -4284,12 +4284,10 @@ impl App {
             self.vibe_speed = 0.0;
         }
         self.vibe_time += elapsed * self.vibe_speed;
-        // Уровни сняты после громкости плеера: тихая громкость не должна гасить анимацию.
-        let gain = if self.normalize { self.current_track().and_then(|track| track.loudness).map_or(1.0, loudness_gain) } else { 1.0 };
-        let gain = (self.volume * gain).max(0.05);
-        let levels = self.player.as_ref().filter(|_| playing && !self.muted).map_or([0.0; 3], |player| player.levels());
+        // Уровни сняты до громкости плеера: тихая громкость и mute не гасят анимацию.
+        let levels = self.player.as_ref().filter(|_| playing).map_or([0.0; 3], |player| player.levels());
         for ((shown, level), boost) in self.vibe_levels.iter_mut().zip(levels).zip(VIBE_BOOST) {
-            let level = (level / gain * boost).min(1.0);
+            let level = (level * boost).min(1.0);
             // Удар подхватывается быстро, затухает плавнее.
             let speed = if level > *shown { VIBE_ATTACK } else { VIBE_RELEASE };
             *shown += (level - *shown) * (1.0 - (-elapsed * speed).exp());
@@ -7443,7 +7441,7 @@ impl App {
             }
             Message::VkFinished(ok) => {
                 self.vk_connecting = false;
-                external::init();
+                external::reload_vk_session();
                 self.vk_account = external::vk_account_name();
                 if ok && self.vk_account.is_some() {
                     return self.notify("ВКонтакте подключён".to_string());
@@ -9773,8 +9771,7 @@ impl App {
         backdrop.particles = if prefs.particles && !self.lite { spec.particles } else { video::Particles::None };
         backdrop.eyes = spec.eyes_reactive && prefs.reactive && !self.lite;
         if backdrop.eyes {
-            let gain = if self.normalize { self.current_track().and_then(|track| track.loudness).map_or(1.0, loudness_gain) } else { 1.0 };
-            let active_gain = if self.is_playing() && !self.muted { (self.volume * gain).max(0.05) } else { 0.0 };
+            let active_gain = if self.is_playing() { 1.0 } else { 0.0 };
             backdrop.audio = self.player.as_ref().map(|p| (p.levels_handle(), active_gain));
         }
         backdrop
@@ -10570,14 +10567,14 @@ impl App {
         }
         items = items.push(item(ui::LINK, "Скопировать ссылку", Message::CopyLink(track.clone())));
         if !track.ugc {
-            items = items.push(item(ui::LINK, "HTML-код", Message::DialogOpen(Dialog::Embed(Embed::track(track)))));
+            items = items.push(item(ui::CODE, "HTML-код", Message::DialogOpen(Dialog::Embed(Embed::track(track)))));
             count += 1.0;
         }
         items = items.push(item(ui::INFO, "Сведения о треке", Message::DialogOpen(Dialog::TrackInfo(track.clone()))));
         count += 2.0;
         // Сторонние источники: подбор варианта трека из других сервисов.
         if self.can_external(track) || external::has_pinned(&track.id) {
-            items = items.push(item(ui::LINK, "Другие источники…", Message::ExternalPickOpen(track.clone())));
+            items = items.push(item(ui::GLOBE, "Другие источники…", Message::ExternalPickOpen(track.clone())));
             count += 1.0;
         }
         // Как в FckCensor: своё название, исполнители, обложка и аудиофайл.
@@ -10858,17 +10855,8 @@ impl App {
             }
         }
 
-        let norm_gain = if self.normalize {
-            track.and_then(|t| t.loudness).map_or(1.0, loudness_gain)
-        } else {
-            1.0
-        };
-        let gain = if self.muted {
-            1.0
-        } else {
-            (self.volume * norm_gain).max(0.05)
-        };
-        let gain_bucket = (gain * 50.0).round() as u16;
+        let gain = 1.0f32;
+        let gain_bucket = 50u16;
 
         let fresh = match &self.keyboard_last_sync {
             Some((sent_id, was_playing, when, from_pos, had_lyrics, sent_cover, sent_gain)) => {
@@ -10889,7 +10877,7 @@ impl App {
         let accent = keylight::effects::Rgb::from_iced(ui::c().accent);
 
         handle.update_playback(keylight::PlaybackSnap {
-            playing: playing && !self.muted,
+            playing,
             position_secs: at,
             position_at: Instant::now(),
             gain,
@@ -12084,21 +12072,14 @@ impl App {
         column![head, scroll].spacing(24).height(Length::Fill).into()
     }
 
-    fn view_visualizer(&self, preview: bool) -> Element<'_, Message> {
-        let norm_gain = if self.normalize {
-            self.current_track().and_then(|t| t.loudness).map_or(1.0, loudness_gain)
-        } else {
-            1.0
-        };
-        let gain = if self.muted { 1.0 } else { (self.volume * norm_gain).max(0.05) };
+    fn view_visualizer(&self) -> Element<'_, Message> {
         let vis = visualizer::Visualizer {
             prefs: self.visualizer,
             spectrum: self.player.as_ref().map(Player::vis_spectrum_handle),
             playing: self.is_playing(),
-            gain,
+            gain: 1.0,
             accent: ui::c().accent,
             cover: self.full_target(),
-            preview,
         };
         canvas(vis).width(Length::Fill).height(Length::Fill).into()
     }
@@ -12160,7 +12141,7 @@ impl App {
         .align_y(Alignment::Center);
         let preview_box = container(
             stack![
-                container(self.view_visualizer(true)).width(Length::Fill).height(Length::Fill).clip(true),
+                container(self.view_visualizer()).width(Length::Fill).height(Length::Fill).clip(true),
                 container(mock_bar).width(Length::Fill).height(Length::Fill).center_y(88.0),
             ],
         )
@@ -14046,7 +14027,7 @@ impl App {
         .into();
         let body: Element<'_, Message> = if self.visualizer.enabled && !self.lite {
             stack![inner]
-                .push_under(container(self.view_visualizer(false)).width(Length::Fill).height(Length::Fill).clip(true))
+                .push_under(container(self.view_visualizer()).width(Length::Fill).height(Length::Fill).clip(true))
                 .into()
         } else {
             inner

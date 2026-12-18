@@ -271,6 +271,7 @@ pub struct Player {
     vis_spectrum: Arc<[AtomicU32; VIS_BANDS]>,
     want_levels: Arc<AtomicBool>,
     want_spectrum: Arc<AtomicBool>,
+    volume: Arc<AtomicU32>,
 }
 
 /// Число частотных полос для 16-полосного анализатора спектра (клавиатурный эквалайзер).
@@ -527,11 +528,12 @@ fn fft_in_place(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
 /// забирает отсюда сэмплы: при смене устройства новое подхватывает тот же звук с того же места.
 #[derive(Clone)]
 struct Relay {
-    source: Arc<Mutex<(MixerSource, Bands, Spectrum)>>,
+    source: Arc<Mutex<(MixerSource, Bands, Spectrum, f32)>>,
     channels: ChannelCount,
     rate: SampleRate,
     want_levels: Arc<AtomicBool>,
     want_spectrum: Arc<AtomicBool>,
+    volume: Arc<AtomicU32>,
 }
 
 impl Iterator for Relay {
@@ -539,7 +541,7 @@ impl Iterator for Relay {
 
     fn next(&mut self) -> Option<Self::Item> {
         let mut output = self.source.lock().unwrap();
-        let (source, bands, spectrum) = &mut *output;
+        let (source, bands, spectrum, current_vol) = &mut *output;
         // Пустой микшер кончается, а устройство выкинуло бы его навсегда: вместо конца тишина.
         let sample = source.next().unwrap_or(0.0);
         if self.want_levels.load(Ordering::Relaxed) {
@@ -548,7 +550,16 @@ impl Iterator for Relay {
         if self.want_spectrum.load(Ordering::Relaxed) {
             spectrum.push(sample);
         }
-        Some(sample)
+        let target = f32::from_bits(self.volume.load(Ordering::Relaxed));
+        let step = 1.0 / (self.rate.get().max(1) as f32 * self.channels.get().max(1) as f32 * 0.005);
+        if (*current_vol - target).abs() <= step {
+            *current_vol = target;
+        } else if *current_vol < target {
+            *current_vol += step;
+        } else {
+            *current_vol -= step;
+        }
+        Some(sample * *current_vol)
     }
 }
 
@@ -782,7 +793,8 @@ impl Player {
         let vis_spectrum: Arc<[AtomicU32; VIS_BANDS]> = Arc::new(std::array::from_fn(|_| AtomicU32::new(0)));
         let want_levels: Arc<AtomicBool> = Arc::default();
         let want_spectrum: Arc<AtomicBool> = Arc::default();
-        let relay = Relay { source: Arc::new(Mutex::new((source, Bands::new(channels, rate, levels.clone()), Spectrum::new(channels, rate, spectrum.clone(), vis_spectrum.clone())))), channels, rate, want_levels: want_levels.clone(), want_spectrum: want_spectrum.clone() };
+        let volume = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let relay = Relay { source: Arc::new(Mutex::new((source, Bands::new(channels, rate, levels.clone()), Spectrum::new(channels, rate, spectrum.clone(), vis_spectrum.clone()), 1.0))), channels, rate, want_levels: want_levels.clone(), want_spectrum: want_spectrum.clone(), volume: volume.clone() };
         device.mixer().add(relay.clone());
         let outputs = [rodio::Player::connect_new(&mixer), rodio::Player::connect_new(&mixer)];
         let slot = Arc::new(Mutex::new(Some(SendDevice(device))));
@@ -811,6 +823,7 @@ impl Player {
             vis_spectrum,
             want_levels,
             want_spectrum,
+            volume,
         })
     }
 
@@ -1002,7 +1015,7 @@ impl Player {
         let _ = self.device_lost.send(());
     }
 
-    /// Громкость басов, середины и верхов того, что звучит сейчас, после громкости плеера.
+    /// Громкость басов, середины и верхов того, что звучит сейчас, до громкости плеера.
     pub fn levels(&self) -> [f32; 3] {
         std::array::from_fn(|band| f32::from_bits(self.levels[band].load(Ordering::Relaxed)))
     }
@@ -1086,9 +1099,7 @@ impl Player {
     }
 
     pub fn set_volume(&self, volume: f32) {
-        for output in self.outputs.iter() {
-            output.set_volume(volume);
-        }
+        self.volume.store(volume.max(0.0).to_bits(), Ordering::Relaxed);
     }
 
     /// Ждёт, пока докачается нужное место, поэтому зовётся в фоне.
@@ -1230,5 +1241,47 @@ Content-Length: 1000
         let mid = bands[7..=10].iter().copied().fold(0.0f32, f32::max);
         let high = bands[13..=15].iter().copied().fold(0.0f32, f32::max);
         assert!(low > 0.08 && mid > 0.08 && high > 0.08, "low={low} mid={mid} high={high}, bands={bands:?}");
+    }
+
+    #[test]
+    fn relay_analyzes_spectrum_when_muted() {
+        use std::num::{NonZeroU16, NonZeroU32};
+        let channels = NonZeroU16::new(1).unwrap();
+        let rate = NonZeroU32::new(44_100).unwrap();
+        let (mixer, source) = rodio::mixer::mixer(channels, rate);
+        let levels: Arc<[AtomicU32; 3]> = Arc::default();
+        let spectrum: Arc<[AtomicU32; SPECTRUM_BANDS]> = Arc::default();
+        let vis_spectrum: Arc<[AtomicU32; VIS_BANDS]> = Arc::new(std::array::from_fn(|_| AtomicU32::new(0)));
+        let want_levels = Arc::new(AtomicBool::new(true));
+        let want_spectrum = Arc::new(AtomicBool::new(true));
+        let volume = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let mut relay = Relay {
+            source: Arc::new(Mutex::new((
+                source,
+                Bands::new(channels, rate, levels.clone()),
+                Spectrum::new(channels, rate, spectrum.clone(), vis_spectrum.clone()),
+                0.0,
+            ))),
+            channels,
+            rate,
+            want_levels,
+            want_spectrum,
+            volume,
+        };
+        let out = rodio::Player::connect_new(&mixer);
+        out.append(rodio::source::SineWave::new(440.0));
+        out.play();
+
+        for _ in 0..(FFT_SIZE * 4) {
+            let s = relay.next().unwrap();
+            assert_eq!(s, 0.0);
+        }
+
+        let spec_peak = spectrum.iter().map(|a| f32::from_bits(a.load(Ordering::Relaxed))).fold(0.0f32, f32::max);
+        let vis_peak = vis_spectrum.iter().map(|a| f32::from_bits(a.load(Ordering::Relaxed))).fold(0.0f32, f32::max);
+        let level_peak = levels.iter().map(|a| f32::from_bits(a.load(Ordering::Relaxed))).fold(0.0f32, f32::max);
+        assert!(spec_peak > 0.2, "expected non-zero spectrum when muted, got {spec_peak}");
+        assert!(vis_peak > 0.2, "expected non-zero vis_spectrum when muted, got {vis_peak}");
+        assert!(level_peak > 0.05, "expected non-zero levels when muted, got {level_peak}");
     }
 }
