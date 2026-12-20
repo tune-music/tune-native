@@ -3,9 +3,9 @@
 //!
 //! Повторяет логику мобильных версий Tune:
 //! - Tier 1: ВКонтакте (если подключён), MP3uk, Hitmotop, LMusic, MP3.pm, JioSaavn, SoundCloud.
-//! - Tier 2: Audius, YouTube Music, Invidious (только автопоиск).
+//! - Tier 2: Audius, Invidious (только автопоиск).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -30,6 +30,7 @@ const VK_APP_ID: &str = "6287487";
 const VK_API_VERSION: &str = "5.289";
 const JIOSAAVN_DES_KEY: &[u8; 8] = b"38346591";
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+const DEFAULT_SC_PROXY: &str = "https://tune-sc-proxy.netlify.app";
 
 const UNWANTED_VARIANT_TOKENS: &[&str] = &[
     "cover", "live", "karaoke", "instrumental", "remix", "slowed", "reverb",
@@ -46,13 +47,12 @@ pub enum Source {
     Mp3Pm,
     JioSaavn,
     SoundCloud,
-    YouTubeMusic,
     Audius,
     Invidious,
 }
 
 impl Source {
-    pub const ALL: [Source; 10] = [
+    pub const ALL: [Source; 9] = [
         Source::Vk,
         Source::Mp3uk,
         Source::Hitmotop,
@@ -60,7 +60,6 @@ impl Source {
         Source::Mp3Pm,
         Source::JioSaavn,
         Source::SoundCloud,
-        Source::YouTubeMusic,
         Source::Audius,
         Source::Invidious,
     ];
@@ -74,7 +73,6 @@ impl Source {
             Source::Mp3Pm => "MP3.pm",
             Source::JioSaavn => "JioSaavn",
             Source::SoundCloud => "SoundCloud",
-            Source::YouTubeMusic => "YT Music",
             Source::Audius => "Audius",
             Source::Invidious => "Invidious",
         }
@@ -89,7 +87,6 @@ impl Source {
             Source::Mp3Pm => "MP3.pm",
             Source::JioSaavn => "JioSaavn",
             Source::SoundCloud => "SoundCloud",
-            Source::YouTubeMusic => "YouTube Music",
             Source::Audius => "Audius",
             Source::Invidious => "Invidious",
         }
@@ -104,7 +101,6 @@ impl Source {
             Source::Mp3Pm => "mp3pm",
             Source::JioSaavn => "jiosaavn",
             Source::SoundCloud => "soundcloud",
-            Source::YouTubeMusic => "ytmusic",
             Source::Audius => "audius",
             Source::Invidious => "invidious",
         }
@@ -192,6 +188,7 @@ struct State {
     initialized: bool,
     positive_cache: HashMap<String, Hit>,
     negative_cache: HashMap<String, Instant>,
+    hls_playlist_cache: HashMap<String, (String, Instant)>,
     options_cache: HashMap<String, (Vec<AudioOption>, Instant)>,
     pinned_hits: HashMap<String, Hit>,
     pinned_records: HashMap<String, PinnedRecord>,
@@ -397,6 +394,7 @@ pub fn reload_vk_session() {
     st.vk_session = loaded;
     st.options_cache.clear();
     st.negative_cache.clear();
+    st.hls_playlist_cache.clear();
 }
 
 pub fn save_vk_session(session: VkSession) {
@@ -417,6 +415,7 @@ pub fn save_vk_session(session: VkSession) {
     st.vk_session = Some(stored);
     st.options_cache.clear();
     st.negative_cache.clear();
+    st.hls_playlist_cache.clear();
 }
 
 pub fn clear_vk_session() {
@@ -436,24 +435,86 @@ pub fn clear_cache() {
     st.pinned_hits.clear();
     st.options_cache.clear();
     st.negative_cache.clear();
+    st.hls_playlist_cache.clear();
     st.active_sources.clear();
 }
 
 // --- HTTP helpers -------------------------------------------------------------------------------
 
-fn search_agent() -> ureq::Agent {
+fn log_url_label(url: &str) -> String {
+    let without_scheme = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url);
+    let no_query = without_scheme.split(&['?', '#'][..]).next().unwrap_or(without_scheme);
+    no_query.chars().take(96).collect()
+}
+
+fn is_sc_proxy_url(url: &str) -> bool {
+    sc_proxy_base().is_some_and(|base| url.starts_with(&base))
+}
+
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(&['/', '?', '#'][..]).next()?;
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    (!host.is_empty()).then_some(host)
+}
+
+pub fn is_soundcloud_media_host(url: &str) -> bool {
+    let Some(host) = url_host(url).map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    host == "sndcdn.com"
+        || host.ends_with(".sndcdn.com")
+        || host == "soundcloud.cloud"
+        || host.ends_with(".soundcloud.cloud")
+}
+
+pub fn parse_content_range_total(header: &str) -> Option<usize> {
+    let raw = header.rsplit('/').next()?.trim();
+    if raw.is_empty() || raw == "*" {
+        return None;
+    }
+    raw.parse::<usize>().ok()
+}
+
+fn sc_chunk_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(4)))
-        .timeout_per_read(Some(Duration::from_secs(10)))
+        .ip_family(ureq::config::IpFamily::Ipv4Only)
+        .max_idle_connections(0)
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_per_read(Some(Duration::from_secs(5)))
         .http_status_as_error(false)
         .build()
         .into()
 }
 
-fn download_agent() -> ureq::Agent {
+fn sc_proxy_agent(connect_secs: u64, read_secs: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(8)))
-        .timeout_per_read(Some(Duration::from_secs(30)))
+        .ip_family(ureq::config::IpFamily::Ipv4Only)
+        .timeout_connect(Some(Duration::from_secs(connect_secs)))
+        .timeout_per_read(Some(Duration::from_secs(read_secs)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+fn agent_for_url(url: &str, connect_secs: u64, read_secs: u64) -> ureq::Agent {
+    if is_sc_proxy_url(url) || is_soundcloud_media_host(url) {
+        sc_proxy_agent(connect_secs, read_secs)
+    } else {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(connect_secs)))
+            .timeout_per_read(Some(Duration::from_secs(read_secs)))
+            .http_status_as_error(false)
+            .build()
+            .into()
+    }
+}
+
+fn search_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(4)))
+        .timeout_per_read(Some(Duration::from_secs(10)))
         .http_status_as_error(false)
         .build()
         .into()
@@ -513,12 +574,23 @@ fn get_bytes(url: &str, headers: &[(&str, &str)], max_bytes: usize) -> Option<Ve
     if !url.starts_with("https://") {
         return None;
     }
-    let mut req = search_agent().get(url);
+    let mut req = agent_for_url(url, 5, 10).get(url);
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    let mut resp = req.call().ok()?;
+    let mut resp = match req.call() {
+        Ok(r) => r,
+        Err(e) => {
+            if is_sc_proxy_url(url) {
+                api::log(&format!("sc-proxy get_bytes {}: {e}", log_url_label(url)));
+            }
+            return None;
+        }
+    };
     if !resp.status().is_success() {
+        if is_sc_proxy_url(url) {
+            api::log(&format!("sc-proxy get_bytes {}: HTTP {}", log_url_label(url), resp.status().as_u16()));
+        }
         return None;
     }
     resp.body_mut().with_config().limit(max_bytes as u64).read_to_vec().ok()
@@ -528,22 +600,27 @@ fn get_text_with_final_url(url: &str, headers: &[(&str, &str)], max_bytes: usize
     if !url.starts_with("https://") {
         return (0, None, url.to_string());
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(4)))
-        .timeout_per_read(Some(Duration::from_secs(timeout_secs)))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let proxied = is_sc_proxy_url(url);
+    let agent = agent_for_url(url, if proxied { 5 } else { 4 }, timeout_secs);
     let mut req = agent.get(url);
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    let Ok(mut resp) = req.call() else {
-        return (0, None, url.to_string());
+    let mut resp = match req.call() {
+        Ok(r) => r,
+        Err(e) => {
+            if proxied {
+                api::log(&format!("sc-proxy get {}: {e}", log_url_label(url)));
+            }
+            return (0, None, url.to_string());
+        }
     };
     let final_url = resp.get_uri().to_string();
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
+        if proxied {
+            api::log(&format!("sc-proxy get {}: HTTP {status}", log_url_label(url)));
+        }
         return (status, None, final_url);
     }
     let text = resp.body_mut().with_config().limit(max_bytes as u64).read_to_string().ok();
@@ -562,22 +639,6 @@ fn get_json_with_status(url: &str, headers: &[(&str, &str)]) -> (u16, Option<Val
 
 fn get_json(url: &str, headers: &[(&str, &str)]) -> Option<Value> {
     get_json_with_status(url, headers).1
-}
-
-fn post_json(url: &str, body: &Value, headers: &[(&str, &str)]) -> Option<Value> {
-    if !url.starts_with("https://") {
-        return None;
-    }
-    let mut req = search_agent().post(url).header("Content-Type", "application/json; charset=utf-8");
-    for (k, v) in headers {
-        req = req.header(*k, *v);
-    }
-    let mut resp = req.send(body.to_string()).ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let text = resp.body_mut().with_config().limit(2 * 1024 * 1024).read_to_string().ok()?;
-    serde_json::from_str(&text).ok()
 }
 
 fn post_form(agent: &ureq::Agent, url: &str, headers: &[(&str, &str)], form: &[(&str, &str)]) -> Option<Value> {
@@ -600,18 +661,28 @@ fn probe_stream(url: &str, headers: &[(String, String)], require_full_get: bool)
     if !url.starts_with("https://") {
         return StreamProbeResult { ok: false, supports_range: false };
     }
-    let mut req = search_agent().get(url);
+    let proxied = is_sc_proxy_url(url);
+    let mut req = agent_for_url(url, if proxied { 5 } else { 4 }, 10).get(url);
     if !require_full_get {
         req = req.header("Range", "bytes=0-1");
     }
     for (k, v) in headers {
         req = req.header(k.as_str(), v.as_str());
     }
-    let Ok(resp) = req.call() else {
-        return StreamProbeResult { ok: false, supports_range: false };
+    let resp = match req.call() {
+        Ok(r) => r,
+        Err(e) => {
+            if proxied {
+                api::log(&format!("sc-proxy probe {}: {e}", log_url_label(url)));
+            }
+            return StreamProbeResult { ok: false, supports_range: false };
+        }
     };
     let code = resp.status().as_u16();
     if code != 200 && code != 206 {
+        if proxied {
+            api::log(&format!("sc-proxy probe {}: HTTP {code}", log_url_label(url)));
+        }
         return StreamProbeResult { ok: false, supports_range: false };
     }
     let ct = resp
@@ -1305,6 +1376,37 @@ pub fn sniff_codec_file(path: &Path) -> &'static str {
 
 // --- SoundCloud client_id & transcodings --------------------------------------------------------
 
+fn sc_proxy_base() -> Option<String> {
+    match std::env::var("TUNE_SC_PROXY") {
+        Ok(val) => {
+            let trimmed = val.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("none")
+            {
+                None
+            } else if trimmed.starts_with("https://") {
+                Some(trimmed.trim_end_matches('/').to_string())
+            } else {
+                Some(DEFAULT_SC_PROXY.to_string())
+            }
+        }
+        Err(_) => Some(DEFAULT_SC_PROXY.to_string()),
+    }
+}
+
+fn sc_proxy_media_url(proxy_base: &str, media_url: &str, rewrite_m3u8: bool) -> String {
+    let base = proxy_base.trim_end_matches('/');
+    let rewrite = if rewrite_m3u8 { "&rewrite=1" } else { "" };
+    format!("{base}/sc/media?url={}{rewrite}", encode_path(media_url))
+}
+
+fn sc_proxy_hls_url(proxy_base: &str, m3u8_url: &str) -> String {
+    let base = proxy_base.trim_end_matches('/');
+    format!("{base}/sc/hls?url={}", encode_path(m3u8_url))
+}
+
 fn extract_sc_client_id(js: &str) -> Option<String> {
     for needle in ["client_id:\"", "client_id: \"", "client_id="] {
         let mut rest = js;
@@ -1782,14 +1884,28 @@ struct ScEntry {
 }
 
 fn search_soundcloud_items(query: &str) -> Vec<ScEntry> {
-    let Some(mut client_id) = soundcloud_client_id(false) else { return Vec::new() };
-    let url = format!("https://api-v2.soundcloud.com/search/tracks?q={}&client_id={client_id}&limit=20", encode_url(query));
-    let (status, mut root_opt) = get_json_with_status(&url, &[("User-Agent", WEB_UA)]);
-    if status == 401 || status == 403 {
-        let Some(fresh) = soundcloud_client_id(true) else { return Vec::new() };
-        client_id = fresh;
-        let retry_url = format!("https://api-v2.soundcloud.com/search/tracks?q={}&client_id={client_id}&limit=20", encode_url(query));
-        root_opt = get_json_with_status(&retry_url, &[("User-Agent", WEB_UA)]).1;
+    let mut root_opt = None;
+    if let Some(proxy) = sc_proxy_base() {
+        let proxy_url = format!("{proxy}/sc/search?q={}&limit=20&compact=1", encode_url(query));
+        let (status, json) = get_json_with_status(&proxy_url, &[("User-Agent", WEB_UA)]);
+        if (200..300).contains(&status) && json.is_some() {
+            root_opt = json;
+        } else {
+            api::log(&format!("sc-proxy search failed: HTTP {status}"));
+        }
+    }
+    if root_opt.is_none() {
+        let Some(mut client_id) = soundcloud_client_id(false) else { return Vec::new() };
+        let url = format!("https://api-v2.soundcloud.com/search/tracks?q={}&client_id={client_id}&limit=20", encode_url(query));
+        let (status, direct_opt) = get_json_with_status(&url, &[("User-Agent", WEB_UA)]);
+        if status == 401 || status == 403 {
+            let Some(fresh) = soundcloud_client_id(true) else { return Vec::new() };
+            client_id = fresh;
+            let retry_url = format!("https://api-v2.soundcloud.com/search/tracks?q={}&client_id={client_id}&limit=20", encode_url(query));
+            root_opt = get_json_with_status(&retry_url, &[("User-Agent", WEB_UA)]).1;
+        } else {
+            root_opt = direct_opt;
+        }
     }
     let Some(collection) = root_opt.as_ref().and_then(|v| v["collection"].as_array()) else {
         return Vec::new();
@@ -1826,13 +1942,105 @@ fn resolve_soundcloud_item(
     candidate: &Candidate,
     transcodings: &[SoundCloudTranscoding],
     auth: Option<&str>,
-    client_id: &str,
 ) -> Option<Hit> {
     let headers = vec![("User-Agent".into(), WEB_UA.into())];
-    let auth_suffix = auth.filter(|s| !s.trim().is_empty()).map(|a| format!("&track_authorization={}", encode_url(a))).unwrap_or_default();
+    let proxy_base = sc_proxy_base();
+    let clean_auth = auth.filter(|s| !s.trim().is_empty());
+    let auth_query_suffix = clean_auth.map(|a| format!("&track_authorization={}", encode_url(a))).unwrap_or_default();
+    let auth_proxy_suffix = clean_auth.map(|a| format!("&auth={}", encode_path(a))).unwrap_or_default();
+    let mut direct_client_id: Option<Option<String>> = None;
+
     for tr in transcodings {
+        if let Some(proxy) = &proxy_base {
+            let req_url = format!("{proxy}/sc/resolve?url={}{auth_proxy_suffix}", encode_path(&tr.url));
+            if let Some(resolved) = get_json(&req_url, &[("User-Agent", WEB_UA)]) {
+                if let Some(stream_url) = resolved["url"].as_str().filter(|u| u.starts_with("https://")) {
+                    if tr.is_hls {
+                        let (_, m3u8_opt, _) = get_text_with_final_url(stream_url, &[("User-Agent", WEB_UA)], 1024 * 1024, 5);
+                        if let Some(m3u8) = m3u8_opt {
+                            if !parse_hls_unencrypted_urls(&m3u8, stream_url).is_empty() {
+                                state().lock().unwrap().hls_playlist_cache.insert(stream_url.to_string(), (m3u8, Instant::now()));
+                                return Some(Hit {
+                                    source: Source::SoundCloud,
+                                    url: stream_url.to_string(),
+                                    headers,
+                                    title: candidate.title.clone(),
+                                    artist: candidate.artist.clone(),
+                                    duration_ms: candidate.duration_ms,
+                                    is_hls: true,
+                                    supports_range: true,
+                                    fetched_at: Instant::now(),
+                                });
+                            }
+                        }
+                        if tr.priority <= 3 {
+                            return Some(Hit {
+                                source: Source::SoundCloud,
+                                url: sc_proxy_hls_url(proxy, stream_url),
+                                headers,
+                                title: candidate.title.clone(),
+                                artist: candidate.artist.clone(),
+                                duration_ms: candidate.duration_ms,
+                                is_hls: false,
+                                supports_range: false,
+                                fetched_at: Instant::now(),
+                            });
+                        } else {
+                            let proxied_url = sc_proxy_media_url(proxy, stream_url, true);
+                            if let Some(m3u8) = get_text(&proxied_url, &[("User-Agent", WEB_UA)], 1024 * 1024) {
+                                let urls = parse_hls_unencrypted_urls(&m3u8, &proxied_url);
+                                if let Some(probe_url) = urls.first() {
+                                    if probe_stream(probe_url, &headers, false).ok {
+                                        return Some(Hit {
+                                            source: Source::SoundCloud,
+                                            url: proxied_url,
+                                            headers,
+                                            title: candidate.title.clone(),
+                                            artist: candidate.artist.clone(),
+                                            duration_ms: candidate.duration_ms,
+                                            is_hls: true,
+                                            supports_range: true,
+                                            fetched_at: Instant::now(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let direct_probe = probe_stream(stream_url, &headers, false);
+                        if direct_probe.ok {
+                            return Some(Hit {
+                                source: Source::SoundCloud,
+                                url: stream_url.to_string(),
+                                headers,
+                                title: candidate.title.clone(),
+                                artist: candidate.artist.clone(),
+                                duration_ms: candidate.duration_ms,
+                                is_hls: false,
+                                supports_range: direct_probe.supports_range,
+                                fetched_at: Instant::now(),
+                            });
+                        }
+                        return Some(Hit {
+                            source: Source::SoundCloud,
+                            url: sc_proxy_media_url(proxy, stream_url, false),
+                            headers,
+                            title: candidate.title.clone(),
+                            artist: candidate.artist.clone(),
+                            duration_ms: candidate.duration_ms,
+                            is_hls: false,
+                            supports_range: true,
+                            fetched_at: Instant::now(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let client_id_opt = direct_client_id.get_or_insert_with(|| soundcloud_client_id(false));
+        let Some(client_id) = client_id_opt.as_deref() else { continue };
         let sep = if tr.url.contains('?') { '&' } else { '?' };
-        let req_url = format!("{}{sep}client_id={client_id}{auth_suffix}", tr.url);
+        let req_url = format!("{}{sep}client_id={client_id}{auth_query_suffix}", tr.url);
         let Some(resolved) = get_json(&req_url, &[("User-Agent", WEB_UA)]) else { continue };
         let Some(stream_url) = resolved["url"].as_str().filter(|u| u.starts_with("https://")) else { continue };
         if tr.is_hls {
@@ -1878,7 +2086,6 @@ fn try_soundcloud_query(track: &Track, query: &str) -> Option<Hit> {
     if entries.is_empty() {
         return None;
     }
-    let client_id = soundcloud_client_id(false)?;
     let track_dur_ms = track.duration.as_millis() as u64;
     let mut scored: Vec<(ScEntry, i32)> = entries
         .into_iter()
@@ -1893,7 +2100,7 @@ fn try_soundcloud_query(track: &Track, query: &str) -> Option<Hit> {
         .collect();
     scored.sort_by(|a, b| b.1.cmp(&a.1));
     for (entry, _) in scored.into_iter().take(3) {
-        if let Some(hit) = resolve_soundcloud_item(&entry.candidate, &entry.transcodings, entry.auth.as_deref(), &client_id) {
+        if let Some(hit) = resolve_soundcloud_item(&entry.candidate, &entry.transcodings, entry.auth.as_deref()) {
             return Some(hit);
         }
     }
@@ -1910,158 +2117,6 @@ fn try_soundcloud(track: &Track, query: &str) -> Option<Hit> {
         let fallback = format!("{artist_prefix} {stripped}").trim().to_string();
         if !fallback.is_empty() && fallback != query {
             return try_soundcloud_query(track, &fallback);
-        }
-    }
-    None
-}
-
-fn collect_renderers<'a>(node: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
-    match node {
-        Value::Object(map) => {
-            if let Some(found) = map.get(key) {
-                out.push(found);
-            }
-            for (k, v) in map {
-                if k != key {
-                    collect_renderers(v, key, out);
-                }
-            }
-        }
-        Value::Array(arr) => {
-            for v in arr {
-                collect_renderers(v, key, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn runs_text(column: Option<&Value>) -> Option<String> {
-    let runs = column?["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"].as_array()?;
-    let joined: String = runs.iter().filter_map(|r| r["text"].as_str()).collect();
-    let trimmed = joined.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-fn search_youtube_music(query: &str, with_songs_filter: bool) -> Vec<Candidate> {
-    let mut body = json!({
-        "context": {
-            "client": {
-                "clientName": "WEB_REMIX",
-                "clientVersion": "1.20250312.01.00",
-                "hl": "ru",
-                "gl": "RU",
-            }
-        },
-        "query": query,
-    });
-    if with_songs_filter {
-        body["params"] = Value::String("EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D".to_string());
-    }
-    let Some(root) = post_json(
-        "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
-        &body,
-        &[("User-Agent", WEB_UA), ("Origin", "https://music.youtube.com")],
-    ) else {
-        return Vec::new();
-    };
-    let mut renderers = Vec::new();
-    collect_renderers(&root, "musicResponsiveListItemRenderer", &mut renderers);
-    let skip_words = ["трек", "песня", "сингл", "альбом", "song", "single", "album", "видео", "video"];
-    renderers
-        .into_iter()
-        .filter_map(|item| {
-            let video_id = item["playlistItemData"]["videoId"]
-                .as_str()
-                .or_else(|| {
-                    item["overlay"]["musicItemThumbnailOverlayRenderer"]["content"]["musicPlayButtonRenderer"]
-                        ["playNavigationEndpoint"]["watchEndpoint"]["videoId"]
-                        .as_str()
-                })?
-                .to_string();
-            let columns = item["flexColumns"].as_array()?;
-            let title = runs_text(columns.first())?;
-            let subtitle_runs = columns
-                .get(1)
-                .and_then(|c| c["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"].as_array());
-            let parts: Vec<String> = subtitle_runs
-                .into_iter()
-                .flatten()
-                .filter_map(|r| r["text"].as_str().map(str::trim))
-                .filter(|s| !s.is_empty() && *s != "•")
-                .map(str::to_string)
-                .collect();
-            let duration_ms = parts.last().map(|s| parse_duration_ms(Some(s))).unwrap_or(0);
-            let artist = parts
-                .iter()
-                .find(|p| parse_duration_ms(Some(p)) == 0 && !skip_words.contains(&p.to_lowercase().as_str()))
-                .cloned()
-                .unwrap_or_default();
-            Some(Candidate {
-                id: video_id,
-                title,
-                artist,
-                duration_ms,
-                source: Source::YouTubeMusic,
-                stream_url: None,
-                headers: Vec::new(),
-                is_hls: false,
-            })
-        })
-        .collect()
-}
-
-fn resolve_youtube_player(candidate: &Candidate) -> Option<Hit> {
-    let clients = [
-        (
-            json!({ "clientName": "IOS", "clientVersion": "20.10.4", "deviceModel": "iPhone16,2", "hl": "ru", "gl": "RU" }),
-            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
-        ),
-        (
-            json!({ "clientName": "ANDROID_VR", "clientVersion": "1.60.19", "androidSdkVersion": 32, "hl": "ru", "gl": "RU" }),
-            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        ),
-    ];
-    for (client_obj, ua) in clients {
-        let payload = json!({
-            "context": { "client": client_obj },
-            "videoId": candidate.id,
-            "contentCheckOk": true,
-            "racyOk": true,
-        });
-        let Some(resp) = post_json("https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false", &payload, &[("User-Agent", ua)]) else {
-            continue;
-        };
-        if let Some(status) = resp["playabilityStatus"]["status"].as_str() {
-            if status != "OK" {
-                continue;
-            }
-        }
-        let Some(formats) = resp["streamingData"]["adaptiveFormats"].as_array() else { continue };
-        // Берём audio/mp4 (AAC): symphonia внутри rodio в tune-native декодирует MP4/AAC, но не WebM/Opus.
-        let best = formats
-            .iter()
-            .filter(|f| {
-                let mime = f["mimeType"].as_str().unwrap_or_default();
-                mime.starts_with("audio/mp4") && f["url"].as_str().is_some_and(|u| u.starts_with("https://"))
-            })
-            .max_by_key(|f| f["bitrate"].as_u64().unwrap_or(0));
-        let Some(audio) = best else { continue };
-        let Some(stream_url) = audio["url"].as_str().map(str::to_string) else { continue };
-        let headers = vec![("User-Agent".into(), ua.into())];
-        let probe = probe_stream(&stream_url, &headers, true);
-        if probe.ok {
-            return Some(Hit {
-                source: Source::YouTubeMusic,
-                url: stream_url,
-                headers,
-                title: candidate.title.clone(),
-                artist: candidate.artist.clone(),
-                duration_ms: candidate.duration_ms,
-                is_hls: false,
-                supports_range: probe.supports_range,
-                fetched_at: Instant::now(),
-            });
         }
     }
     None
@@ -2177,18 +2232,6 @@ fn try_provider(source: Source, track: &Track, query: &str) -> Option<Hit> {
         }
         Source::SoundCloud => try_soundcloud(track, query),
         Source::Audius => probe_ranked(track, search_audius(query)),
-        Source::YouTubeMusic => {
-            let mut cands = search_youtube_music(query, true);
-            if cands.is_empty() {
-                cands = search_youtube_music(query, false);
-            }
-            for cand in rank_candidates(track, cands).into_iter().take(2) {
-                if let Some(hit) = resolve_youtube_player(&cand) {
-                    return Some(hit);
-                }
-            }
-            None
-        }
         Source::Invidious => try_invidious(track, query),
     }
 }
@@ -2235,7 +2278,7 @@ fn resolve_query(track: &Track, query: &str, exclude: &[Source], include_tier2: 
     if !include_tier2 {
         return None;
     }
-    let mut tier2 = vec![Source::Audius, Source::YouTubeMusic, Source::Invidious];
+    let mut tier2 = vec![Source::Audius, Source::Invidious];
     tier2.retain(|s| !exclude.contains(s));
     race_providers(&tier2, track, query)
 }
@@ -2331,7 +2374,6 @@ pub fn search_all_options(track: &Track, force_refresh: bool) -> Vec<AudioOption
         Source::JioSaavn,
         Source::SoundCloud,
         Source::Audius,
-        Source::YouTubeMusic,
     ]);
 
     let (tx, rx) = mpsc::channel::<Vec<AudioOption>>();
@@ -2369,13 +2411,6 @@ pub fn search_all_options(track: &Track, force_refresh: bool) -> Vec<AudioOption
                     })
                     .collect(),
                 Source::Audius => score_loose_list(&track, search_audius(&raw_q)),
-                Source::YouTubeMusic => {
-                    let mut cands = search_youtube_music(&raw_q, true);
-                    if cands.is_empty() {
-                        cands = search_youtube_music(&raw_q, false);
-                    }
-                    score_loose_list(&track, cands)
-                }
                 Source::Invidious => Vec::new(),
             };
             let _ = tx.send(chunk);
@@ -2443,26 +2478,283 @@ pub fn resolve_option(option: &AudioOption) -> Option<Hit> {
         Source::Mp3uk | Source::Hitmotop | Source::LMusic | Source::Mp3Pm | Source::Audius => probe_candidate_hit(cand),
         Source::JioSaavn => resolve_jiosaavn_hit(cand),
         Source::SoundCloud => {
-            let client_id = soundcloud_client_id(false)?;
-            resolve_soundcloud_item(cand, &option.sc_transcodings, option.sc_auth.as_deref(), &client_id)
+            resolve_soundcloud_item(cand, &option.sc_transcodings, option.sc_auth.as_deref())
         }
-        Source::YouTubeMusic => resolve_youtube_player(cand),
         Source::Invidious => None,
     }
 }
 
 // --- Downloading (Direct + HLS AES-128-CBC / MPEG-TS) -------------------------------------------
 
+const SC_CHUNK_SIZE: usize = 12 * 1024;
+const SC_CHUNK_CONCURRENCY: usize = 28;
+
+fn send_range_chunk(
+    url: &str,
+    headers: &[(String, String)],
+    start: usize,
+    end: usize,
+) -> Result<(Vec<u8>, Option<usize>), String> {
+    let mut last_err = "Не удалось получить фрагмент трека".to_string();
+    for attempt in 0..=2 {
+        let mut req = sc_chunk_agent().get(url);
+        let mut has_accept = false;
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("accept") {
+                has_accept = true;
+            }
+            if !k.eq_ignore_ascii_case("host")
+                && !k.eq_ignore_ascii_case("accept-encoding")
+                && !k.eq_ignore_ascii_case("connection")
+            {
+                req = req.header(k.as_str(), v.as_str());
+            }
+        }
+        if !has_accept {
+            req = req.header("Accept", "*/*");
+        }
+        req = req
+            .header("Accept-Encoding", "identity")
+            .header("Connection", "close")
+            .header("Range", &format!("bytes={start}-{end}"));
+
+        match req.call() {
+            Ok(mut resp) => {
+                let code = resp.status().as_u16();
+                if code != 200 && code != 206 {
+                    last_err = format!("Ошибка загрузки фрагмента ({code})");
+                } else {
+                    let total = if code == 206 {
+                        resp.headers()
+                            .get("content-range")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_content_range_total)
+                    } else {
+                        None
+                    };
+                    let max_len = end.saturating_sub(start).saturating_add(4096).max(64 * 1024);
+                    match resp.body_mut().with_config().limit(max_len as u64).read_to_vec() {
+                        Ok(data) => return Ok((data, total)),
+                        Err(_) => last_err = "Пустой фрагмент потока".to_string(),
+                    }
+                }
+            }
+            Err(_) => {
+                last_err = "Не удалось получить файл трека".to_string();
+            }
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    Err(last_err)
+}
+
+fn download_chunked_range(url: &str, headers: &[(String, String)], out: &mut impl Write) -> Result<(), String> {
+    let (first_data, total_opt) = send_range_chunk(url, headers, 0, SC_CHUNK_SIZE - 1)?;
+    let Some(total) = total_opt else {
+        if first_data.len() > MAX_DOWNLOAD_BYTES {
+            return Err("Аудиофайл слишком большой".into());
+        }
+        out.write_all(&first_data).map_err(|e| format!("Ошибка записи файла: {e}"))?;
+        return Ok(());
+    };
+    if first_data.len() >= total {
+        if first_data.len() > MAX_DOWNLOAD_BYTES {
+            return Err("Аудиофайл слишком большой".into());
+        }
+        out.write_all(&first_data).map_err(|e| format!("Ошибка записи файла: {e}"))?;
+        return Ok(());
+    }
+    if total > MAX_DOWNLOAD_BYTES {
+        return Err("Аудиофайл слишком большой".into());
+    }
+
+    let mut ranges = Vec::new();
+    let mut offset = first_data.len();
+    while offset < total {
+        let end = (offset + SC_CHUNK_SIZE - 1).min(total - 1);
+        ranges.push((offset, end));
+        offset = end + 1;
+    }
+
+    let mut parts = Vec::with_capacity(ranges.len() + 1);
+    parts.push((0usize, first_data));
+    let (tx, rx) = mpsc::channel::<Result<(usize, Vec<u8>), String>>();
+    let mut next_idx = 0usize;
+    let mut active = 0usize;
+
+    while active < SC_CHUNK_CONCURRENCY && next_idx < ranges.len() {
+        let (start, end) = ranges[next_idx];
+        next_idx += 1;
+        active += 1;
+        let tx = tx.clone();
+        let u = url.to_string();
+        let h = headers.to_vec();
+        std::thread::spawn(move || {
+            let res = send_range_chunk(&u, &h, start, end).map(|(data, _)| (start, data));
+            let _ = tx.send(res);
+        });
+    }
+    while active > 0 {
+        let res = rx.recv().map_err(|_| "Не удалось получить файл трека".to_string())??;
+        active -= 1;
+        parts.push(res);
+        if next_idx < ranges.len() {
+            let (start, end) = ranges[next_idx];
+            next_idx += 1;
+            active += 1;
+            let tx = tx.clone();
+            let u = url.to_string();
+            let h = headers.to_vec();
+            std::thread::spawn(move || {
+                let res = send_range_chunk(&u, &h, start, end).map(|(data, _)| (start, data));
+                let _ = tx.send(res);
+            });
+        }
+    }
+
+    parts.sort_by_key(|(start, _)| *start);
+    for (_, chunk) in parts {
+        out.write_all(&chunk).map_err(|e| format!("Ошибка записи файла: {e}"))?;
+    }
+    Ok(())
+}
+
+fn download_soundcloud_hls(
+    segments: &[HlsSegment],
+    keys: &HashMap<String, [u8; 16]>,
+    headers: &[(String, String)],
+    out: &mut impl Write,
+) -> Result<(), String> {
+    struct ChunkJob {
+        seg_idx: usize,
+        start: usize,
+        end: usize,
+        is_first: bool,
+    }
+    struct ChunkResult {
+        seg_idx: usize,
+        start: usize,
+        is_first: bool,
+        data: Vec<u8>,
+        total: Option<usize>,
+    }
+
+    let mut pending = VecDeque::new();
+    for idx in 0..segments.len() {
+        pending.push_back(ChunkJob {
+            seg_idx: idx,
+            start: 0,
+            end: SC_CHUNK_SIZE - 1,
+            is_first: true,
+        });
+    }
+    let mut segment_parts: Vec<Vec<(usize, Vec<u8>)>> = vec![Vec::new(); segments.len()];
+    let (tx, rx) = mpsc::channel::<Result<ChunkResult, String>>();
+    let mut active = 0usize;
+
+    while active < SC_CHUNK_CONCURRENCY {
+        let Some(job) = pending.pop_front() else { break };
+        active += 1;
+        let tx = tx.clone();
+        let seg_url = segments[job.seg_idx].url.clone();
+        let h = headers.to_vec();
+        std::thread::spawn(move || {
+            let res = send_range_chunk(&seg_url, &h, job.start, job.end).map(|(data, total)| ChunkResult {
+                seg_idx: job.seg_idx,
+                start: job.start,
+                is_first: job.is_first,
+                data,
+                total: if job.is_first { total } else { None },
+            });
+            let _ = tx.send(res);
+        });
+    }
+
+    while active > 0 {
+        let res = rx.recv().map_err(|_| "Ошибка загрузки потока".to_string())??;
+        active -= 1;
+        if res.is_first {
+            let total = res.total.unwrap_or(res.data.len());
+            let mut offset = res.data.len();
+            while offset < total {
+                let end = (offset + SC_CHUNK_SIZE - 1).min(total - 1);
+                pending.push_back(ChunkJob {
+                    seg_idx: res.seg_idx,
+                    start: offset,
+                    end,
+                    is_first: false,
+                });
+                offset = end + 1;
+            }
+        }
+        segment_parts[res.seg_idx].push((res.start, res.data));
+
+        while active < SC_CHUNK_CONCURRENCY {
+            let Some(job) = pending.pop_front() else { break };
+            active += 1;
+            let tx = tx.clone();
+            let seg_url = segments[job.seg_idx].url.clone();
+            let h = headers.to_vec();
+            std::thread::spawn(move || {
+                let res = send_range_chunk(&seg_url, &h, job.start, job.end).map(|(data, total)| ChunkResult {
+                    seg_idx: job.seg_idx,
+                    start: job.start,
+                    is_first: job.is_first,
+                    data,
+                    total: if job.is_first { total } else { None },
+                });
+                let _ = tx.send(res);
+            });
+        }
+    }
+
+    let mut audio_pid: Option<u16> = None;
+    for (idx, seg) in segments.iter().enumerate() {
+        let parts = &mut segment_parts[idx];
+        parts.sort_by_key(|(start, _)| *start);
+        let total_len: usize = parts.iter().map(|(_, p)| p.len()).sum();
+        let mut raw = Vec::with_capacity(total_len);
+        for (_, part) in parts.iter() {
+            raw.extend_from_slice(part);
+        }
+        let chunk = if let Some(k) = seg.key_url.as_ref().and_then(|k| keys.get(k).copied()) {
+            decrypt_aes128_cbc(&raw, &k, &seg.iv.unwrap_or_else(|| hls_sequence_iv(seg.sequence)))?
+        } else {
+            raw
+        };
+        if is_mpeg_ts_stream(&chunk) {
+            extract_mpeg_ts_audio(&chunk, &mut audio_pid, out).map_err(|e| format!("Ошибка записи потока: {e}"))?;
+        } else {
+            out.write_all(&chunk).map_err(|e| format!("Ошибка записи потока: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn download_direct(url: &str, headers: &[(String, String)], out: &mut impl Write) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err("Неверный адрес файла".into());
     }
-    let mut req = download_agent().get(url);
+    if is_soundcloud_media_host(url) {
+        return download_chunked_range(url, headers, out);
+    }
+    let proxied = is_sc_proxy_url(url);
+    let mut req = agent_for_url(url, 8, 30).get(url);
     for (k, v) in headers {
         req = req.header(k.as_str(), v.as_str());
     }
-    let mut resp = req.call().map_err(|_| "Не удалось получить файл трека".to_string())?;
+    let mut resp = req.call().map_err(|e| {
+        if proxied {
+            api::log(&format!("sc-proxy download_direct {}: {e}", log_url_label(url)));
+        }
+        "Не удалось получить файл трека".to_string()
+    })?;
     if !resp.status().is_success() {
+        if proxied {
+            api::log(&format!("sc-proxy download_direct {}: HTTP {}", log_url_label(url), resp.status().as_u16()));
+        }
         return Err("Сервер не отдал аудиофайл".into());
     }
     let total = resp
@@ -2500,7 +2792,21 @@ fn download_direct(url: &str, headers: &[(String, String)], out: &mut impl Write
 
 fn download_hls(m3u8_url: &str, headers: &[(String, String)], out: &mut impl Write) -> Result<(), String> {
     let h_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let playlist = get_text(m3u8_url, &h_refs, 1024 * 1024).ok_or("Не удалось загрузить поток")?;
+    let cached_playlist = {
+        let mut st = state().lock().unwrap();
+        match st.hls_playlist_cache.get(m3u8_url) {
+            Some((text, at)) if at.elapsed() < Duration::from_secs(60) => Some(text.clone()),
+            Some(_) => {
+                st.hls_playlist_cache.remove(m3u8_url);
+                None
+            }
+            None => None,
+        }
+    };
+    let playlist = match cached_playlist {
+        Some(text) => text,
+        None => get_text(m3u8_url, &h_refs, 1024 * 1024).ok_or("Не удалось загрузить поток")?,
+    };
     let segments = parse_hls_segments(&playlist, m3u8_url);
     if segments.is_empty() {
         return Err("Пустой аудиопоток".into());
@@ -2516,22 +2822,36 @@ fn download_hls(m3u8_url: &str, headers: &[(String, String)], out: &mut impl Wri
             .ok_or("Не удалось загрузить ключ потока")?;
         keys.insert(key_url.clone(), key_bytes);
     }
+    if is_soundcloud_media_host(m3u8_url) || segments.iter().any(|s| is_soundcloud_media_host(&s.url)) {
+        return download_soundcloud_hls(&segments, &keys, headers, out);
+    }
 
+    let agent = agent_for_url(m3u8_url, 8, 30);
     let mut audio_pid: Option<u16> = None;
     for batch in segments.chunks(6) {
         let handles: Vec<_> = batch
             .iter()
             .map(|seg| {
+                let agent = agent.clone();
                 let seg = seg.clone();
                 let headers = headers.to_vec();
                 let key = seg.key_url.as_ref().and_then(|k| keys.get(k).copied());
                 std::thread::spawn(move || -> Result<Vec<u8>, String> {
-                    let mut req = download_agent().get(&seg.url);
+                    let proxied = is_sc_proxy_url(&seg.url);
+                    let mut req = agent.get(&seg.url);
                     for (k, v) in &headers {
                         req = req.header(k.as_str(), v.as_str());
                     }
-                    let mut resp = req.call().map_err(|_| "Ошибка загрузки потока".to_string())?;
+                    let mut resp = req.call().map_err(|e| {
+                        if proxied {
+                            api::log(&format!("sc-proxy hls seg {}: {e}", log_url_label(&seg.url)));
+                        }
+                        "Ошибка загрузки потока".to_string()
+                    })?;
                     if !resp.status().is_success() {
+                        if proxied {
+                            api::log(&format!("sc-proxy hls seg {}: HTTP {}", log_url_label(&seg.url), resp.status().as_u16()));
+                        }
                         return Err("Ошибка загрузки потока".into());
                     }
                     let raw = resp
@@ -2803,5 +3123,67 @@ mod tests {
         let mut pid = None;
         extract_mpeg_ts_audio(&pkt, &mut pid, &mut out).unwrap();
         assert!(out.starts_with(b"AUDIO"));
+    }
+
+    #[test]
+    fn encodes_sc_proxy_media_urls_and_parses_rewritten_m3u8() {
+        let base = DEFAULT_SC_PROXY;
+        let raw = "https://playback.media-streaming.soundcloud.cloud/abc/playlist.m3u8?a=1&b=c+d";
+        let hls = sc_proxy_media_url(base, raw, true);
+        assert_eq!(
+            hls,
+            format!("{DEFAULT_SC_PROXY}/sc/media?url=https%3A%2F%2Fplayback.media-streaming.soundcloud.cloud%2Fabc%2Fplaylist.m3u8%3Fa%3D1%26b%3Dc%2Bd&rewrite=1")
+        );
+        let direct = sc_proxy_media_url("https://proxy.example/", "https://cf-media.sndcdn.com/x.mp3?sig=1=2", false);
+        assert_eq!(
+            direct,
+            "https://proxy.example/sc/media?url=https%3A%2F%2Fcf-media.sndcdn.com%2Fx.mp3%3Fsig%3D1%3D2"
+        );
+        let assembled = sc_proxy_hls_url("https://proxy.example/", "https://playback.media-streaming.soundcloud.cloud/abc/playlist.m3u8?a=1&b=2");
+        assert_eq!(
+            assembled,
+            "https://proxy.example/sc/hls?url=https%3A%2F%2Fplayback.media-streaming.soundcloud.cloud%2Fabc%2Fplaylist.m3u8%3Fa%3D1%26b%3D2"
+        );
+
+        let init_url = sc_proxy_media_url(base, "https://playback.media-streaming.soundcloud.cloud/abc/init.mp4?Policy=x&Signature=y", false);
+        let seg_url = sc_proxy_media_url(base, "https://playback.media-streaming.soundcloud.cloud/abc/seg0.m4s?Policy=x&Signature=y", false);
+        let m3u8 = format!(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"{init_url}\"\n#EXTINF:10.0,\n{seg_url}\n"
+        );
+        let segs = parse_hls_segments(&m3u8, &hls);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].url, init_url);
+        assert_eq!(segs[1].url, seg_url);
+    }
+
+    #[test]
+    fn matches_soundcloud_media_hosts_and_parses_content_range() {
+        assert!(is_soundcloud_media_host("https://playback.media-streaming.soundcloud.cloud/a/b.m3u8"));
+        assert!(is_soundcloud_media_host("https://cf-media.sndcdn.com/track.mp3"));
+        assert!(is_soundcloud_media_host("https://sndcdn.com/a"));
+        assert!(is_soundcloud_media_host("https://soundcloud.cloud/a"));
+        assert!(!is_soundcloud_media_host("https://tune-sc-proxy.netlify.app/sc/search"));
+        assert!(!is_soundcloud_media_host("https://evil-sndcdn.com/a.mp3"));
+        assert!(!is_soundcloud_media_host("https://example.com/a.mp3"));
+
+        assert_eq!(parse_content_range_total("bytes 0-12287/204800"), Some(204800));
+        assert_eq!(parse_content_range_total("bytes 0-10/*"), None);
+        assert_eq!(parse_content_range_total(""), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn soundcloud_proxy_end_to_end() {
+        let track = sample_track("Around the World", "Daft Punk", 429);
+        let hit = try_soundcloud(&track, "Daft Punk Around the World Westend")
+            .expect("SoundCloud proxy search+resolve should return a hit");
+        assert!(hit.url.starts_with(DEFAULT_SC_PROXY), "expected proxied URL, got {}", hit.url);
+        let dest = std::env::temp_dir().join(format!("tune_sc_smoke_{}.audio", now_secs()));
+        let codec = download_hit_to(&hit, &dest).expect("download_hit_to should succeed via proxy");
+        let size = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+        let _ = fs::remove_file(&dest);
+        println!("SC proxy smoke test ok: source={:?} is_hls={} codec={} bytes={}", hit.source, hit.is_hls, codec, size);
+        assert!(matches!(codec.as_str(), "mp3" | "m4a" | "aac"), "unexpected codec: {codec}");
+        assert!(size > 100 * 1024, "downloaded file too small: {size} bytes");
     }
 }
